@@ -1,0 +1,6 @@
+{
+  "name": "Strata — VPS File Manager & Cloud Sync",
+  "description": "Lightweight self-hosted VPS file manager with desktop and mobile workflows, effortless file moving and deletion, built-in editor, archive tools, and cloud storage synchronization.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
