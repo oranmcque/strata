@@ -302,8 +302,8 @@ export function isTextEditable(filename: string, configuredExtensions?: string[]
   const customExts = configuredExtensions ?? getActiveConfig().transfers.inlineEditorExtensions;
   const ext = path.extname(base);
 
-  // Match exact filenames like ".env", "Dockerfile", "Caddyfile"
-  if (customExts.includes(base) || (ext && customExts.includes(ext))) {
+  // Match exact filenames like ".env", ".env.local", "Dockerfile", "Caddyfile"
+  if (base.startsWith('.env.') || customExts.includes(base) || (ext && customExts.includes(ext))) {
     return true;
   }
   if (['dockerfile', 'makefile', 'caddyfile', 'readme', 'license', '.gitignore'].includes(base)) {

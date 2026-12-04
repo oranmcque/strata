@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   Clock,
   Cloud,
+  FileCode2,
   Folder,
   HardDrive,
   Lock,
@@ -31,6 +32,7 @@ interface SidebarProps {
   mounts: MountHealth[];
   stats: SystemStats | null;
   pendingSyncCount: number;
+  openEditorTabsCount: number;
   darkMode: boolean;
   humanReadableSizes: boolean;
   onToggleDark: () => void;
@@ -50,6 +52,7 @@ export function Sidebar({
   mounts,
   stats,
   pendingSyncCount,
+  openEditorTabsCount,
   darkMode,
   humanReadableSizes,
   onToggleDark,
@@ -91,6 +94,12 @@ export function Sidebar({
     count?: number;
   }> = [
     { id: 'files', label: 'Files', icon: HardDrive },
+    {
+      id: 'editor',
+      label: 'Editor',
+      icon: FileCode2,
+      count: openEditorTabsCount > 0 ? openEditorTabsCount : undefined,
+    },
     { id: 'recent', label: 'Recent', icon: Clock },
     { id: 'starred', label: 'Starred', icon: Star },
     {

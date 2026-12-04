@@ -10,6 +10,7 @@ import {
   Download,
   Eye,
   EyeOff,
+  FileCode2,
   FilePlus2,
   FolderInput,
   FolderPlus,
@@ -29,6 +30,7 @@ import {
 } from 'lucide-react';
 import { ActionSheet } from './components/ActionSheet';
 import { CloudSyncHub } from './components/CloudSyncHub';
+import { CodeEditorWorkspace, type EditorTab } from './components/CodeEditorWorkspace';
 import { FileBrowser } from './components/FileBrowser';
 import { FilePreviewEditor } from './components/FilePreviewEditor';
 import { MoveCopyModal } from './components/MoveCopyModal';
@@ -38,6 +40,7 @@ import { Sidebar } from './components/Sidebar';
 import { TrashView } from './components/TrashView';
 import { api, setAccessToken } from './lib/api';
 import { getParentPath, splitBreadcrumbs } from './lib/format';
+import { detectLanguage } from './lib/syntaxHighlight';
 import type {
   ActiveSection,
   ClipboardState,
@@ -153,6 +156,12 @@ export default function App() {
   const [conflictPrompt, setConflictPrompt] = useState<ConflictPrompt | null>(null);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
 
+  // Multi-file IDE tabs state (preserved while browsing folders)
+  const [editorTabs, setEditorTabs] = useState<EditorTab[]>([]);
+  const [activeEditorTabKey, setActiveEditorTabKey] = useState<string | null>(null);
+  const editorTabsRef = useRef<EditorTab[]>([]);
+  editorTabsRef.current = editorTabs;
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
 
@@ -259,7 +268,7 @@ export default function App() {
   };
 
   const loadCurrentView = useCallback(async () => {
-    if (activeSection === 'settings' || activeSection === 'sync') {
+    if (activeSection === 'settings' || activeSection === 'sync' || activeSection === 'editor') {
       setLoading(false);
       return;
     }
@@ -395,6 +404,158 @@ export default function App() {
     }
   };
 
+  // Keep open editor tabs in sync with live location Read-Only locks & labels
+  useEffect(() => {
+    if (locations.length === 0) return;
+    setEditorTabs((prev) =>
+      prev.map((tab) => {
+        const loc = locations.find((l) => l.id === tab.entry.locationId);
+        if (!loc) return tab;
+        if (tab.readOnly === loc.readOnly && tab.locationLabel === loc.label) return tab;
+        return { ...tab, readOnly: loc.readOnly, locationLabel: loc.label };
+      })
+    );
+  }, [locations]);
+
+  const openInEditor = useCallback(
+    async (entry: FileEntry) => {
+      const key = `${entry.locationId}:${entry.path}`;
+      const existing = editorTabsRef.current.find((t) => t.key === key);
+      if (existing) {
+        setActiveEditorTabKey(key);
+        setActiveSection('editor');
+        return;
+      }
+
+      const loc = locations.find((l) => l.id === entry.locationId);
+      const newTab: EditorTab = {
+        key,
+        entry,
+        readOnly: Boolean(loc?.readOnly),
+        locationLabel: loc?.label || activeLocation?.label || 'Location',
+        content: '',
+        originalContent: '',
+        sha256: null,
+        language: detectLanguage(entry.name),
+        loading: true,
+        saving: false,
+        error: null,
+        savedFlash: false,
+        history: [{ content: '', selStart: 0, selEnd: 0 }],
+        historyIndex: 0,
+        selStart: 0,
+        selEnd: 0,
+        scrollTop: 0,
+        scrollLeft: 0,
+      };
+
+      setEditorTabs((prev) => [...prev, newTab]);
+      setActiveEditorTabKey(key);
+      setActiveSection('editor');
+
+      try {
+        const res = await api.readFileContent(entry.path, entry.locationId);
+        setEditorTabs((prev) =>
+          prev.map((t) =>
+            t.key === key
+              ? {
+                  ...t,
+                  entry: res.entry,
+                  content: res.content,
+                  originalContent: res.content,
+                  sha256: res.sha256,
+                  loading: false,
+                  error: null,
+                  history: [{ content: res.content, selStart: 0, selEnd: 0 }],
+                  historyIndex: 0,
+                }
+              : t
+          )
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to read file';
+        setEditorTabs((prev) =>
+          prev.map((t) => (t.key === key ? { ...t, loading: false, error: msg } : t))
+        );
+      }
+    },
+    [locations, activeLocation?.label]
+  );
+
+  const handleUpdateEditorTab = useCallback((key: string, updater: (tab: EditorTab) => EditorTab) => {
+    setEditorTabs((prev) => prev.map((t) => (t.key === key ? updater(t) : t)));
+  }, []);
+
+  const handleCloseEditorTab = useCallback((key: string) => {
+    setEditorTabs((prev) => {
+      const idx = prev.findIndex((t) => t.key === key);
+      if (idx === -1) return prev;
+      const next = prev.filter((t) => t.key !== key);
+      setActiveEditorTabKey((curr) => {
+        if (curr !== key) return curr;
+        if (next.length === 0) return null;
+        return next[Math.min(idx, next.length - 1)].key;
+      });
+      return next;
+    });
+  }, []);
+
+  const handleSaveEditorTab = useCallback(
+    async (key: string): Promise<boolean> => {
+      const tab = editorTabsRef.current.find((t) => t.key === key);
+      if (!tab || tab.loading || tab.saving) return false;
+      if (tab.readOnly) {
+        notify(`"${tab.locationLabel}" is locked in Read-Only mode.`, 'error');
+        return false;
+      }
+      if (tab.content === tab.originalContent) return true;
+
+      setEditorTabs((prev) => prev.map((t) => (t.key === key ? { ...t, saving: true, error: null } : t)));
+      try {
+        const res = await api.saveFileContent(tab.entry.path, tab.content, tab.entry.locationId);
+        setEditorTabs((prev) =>
+          prev.map((t) =>
+            t.key === key
+              ? {
+                  ...t,
+                  entry: res.entry,
+                  originalContent: tab.content,
+                  sha256: res.sha256,
+                  saving: false,
+                  savedFlash: true,
+                  error: null,
+                }
+              : t
+          )
+        );
+        setTimeout(() => {
+          setEditorTabs((prev) => prev.map((t) => (t.key === key ? { ...t, savedFlash: false } : t)));
+        }, 2000);
+        refreshTreeAndStats();
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Save failed';
+        setEditorTabs((prev) => prev.map((t) => (t.key === key ? { ...t, saving: false, error: msg } : t)));
+        notify(msg, 'error');
+        return false;
+      }
+    },
+    [notify, refreshTreeAndStats]
+  );
+
+  const handleSaveAllEditorTabs = useCallback(async () => {
+    const dirty = editorTabsRef.current.filter((t) => !t.readOnly && t.content !== t.originalContent);
+    if (dirty.length === 0) return;
+    let saved = 0;
+    for (const tab of dirty) {
+      const ok = await handleSaveEditorTab(tab.key);
+      if (ok) saved++;
+    }
+    if (saved > 0) {
+      notify(`Saved ${saved} ${saved === 1 ? 'file' : 'files'}`, 'success');
+    }
+  }, [handleSaveEditorTab, notify]);
+
   const handleOpenEntry = (entry: FileEntry) => {
     if (entry.isDirectory) {
       setActiveSection('files');
@@ -402,10 +563,12 @@ export default function App() {
       setSearchQuery('');
       setCategoryFilter('all');
       setCurrentPath(entry.path);
+    } else if (entry.isTextEditable) {
+      openInEditor(entry);
     } else {
       setPreviewState({
         entry,
-        tab: entry.isTextEditable || entry.isPreviewImage ? 'editor' : 'details',
+        tab: entry.isPreviewImage ? 'editor' : 'details',
       });
     }
   };
@@ -539,6 +702,7 @@ export default function App() {
           const prevKey = `${prev.entry.locationId}:${prev.entry.path}`;
           return keysToMark.includes(prevKey) ? null : prev;
         });
+        setEditorTabs((prev) => prev.filter((t) => !keysToMark.includes(t.key)));
 
         await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
 
@@ -647,7 +811,14 @@ export default function App() {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (previewState || promptState || moveCopyState || actionSheetEntry || conflictPrompt) return;
-      if (activeSection === 'sync' || activeSection === 'trash' || activeSection === 'settings') return;
+      if (
+        activeSection === 'editor' ||
+        activeSection === 'sync' ||
+        activeSection === 'trash' ||
+        activeSection === 'settings'
+      ) {
+        return;
+      }
 
       const mod = e.metaKey || e.ctrlKey;
       const selArr = Array.from(selectedPaths);
@@ -770,15 +941,17 @@ export default function App() {
   const sectionTitle =
     activeSection === 'files'
       ? breadcrumbs[breadcrumbs.length - 1]?.label || activeLocation?.label || 'Files'
-      : activeSection === 'recent'
-        ? 'Recent Files'
-        : activeSection === 'starred'
-          ? 'Starred'
-          : activeSection === 'sync'
-            ? 'Cloud Sync'
-            : activeSection === 'settings'
-              ? 'Settings'
-              : 'Trash';
+      : activeSection === 'editor'
+        ? 'Editor'
+        : activeSection === 'recent'
+          ? 'Recent Files'
+          : activeSection === 'starred'
+            ? 'Starred'
+            : activeSection === 'sync'
+              ? 'Cloud Sync'
+              : activeSection === 'settings'
+                ? 'Settings'
+                : 'Trash';
 
   return (
     <div
@@ -835,6 +1008,7 @@ export default function App() {
         mounts={mounts}
         stats={stats}
         pendingSyncCount={syncMap?.pendingCount ?? 0}
+        openEditorTabsCount={editorTabs.length}
         darkMode={darkMode}
         humanReadableSizes={humanReadableSizes}
         onToggleDark={() => setDarkMode((d) => !d)}
@@ -943,7 +1117,10 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {activeSection !== 'sync' && activeSection !== 'trash' && activeSection !== 'settings' && (
+            {activeSection !== 'editor' &&
+              activeSection !== 'sync' &&
+              activeSection !== 'trash' &&
+              activeSection !== 'settings' && (
               <div className="hidden md:flex items-center relative w-56 lg:w-64">
                 <Search size={15} className="absolute left-3 text-slate-400 pointer-events-none" />
                 <input
@@ -978,7 +1155,10 @@ export default function App() {
               </button>
             )}
 
-            {activeSection !== 'sync' && activeSection !== 'settings' && !isReadOnlyLocation && (
+            {activeSection !== 'editor' &&
+              activeSection !== 'sync' &&
+              activeSection !== 'settings' &&
+              !isReadOnlyLocation && (
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
@@ -997,7 +1177,13 @@ export default function App() {
           </div>
         )}
 
-        <main className="flex-1 p-3 sm:p-5 lg:p-6 max-w-[1440px] w-full mx-auto space-y-4">
+        <main
+          className={
+            activeSection === 'editor'
+              ? 'flex-1 p-2 sm:p-4 max-w-[1600px] w-full mx-auto'
+              : 'flex-1 p-3 sm:p-5 lg:p-6 max-w-[1440px] w-full mx-auto space-y-4'
+          }
+        >
           {/* Read-Only Location Notice */}
           {isReadOnlyLocation && activeLocation && (
             <div className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 text-xs text-slate-600 dark:text-slate-300">
@@ -1047,7 +1233,24 @@ export default function App() {
             </div>
           )}
 
-          {activeSection === 'settings' && config ? (
+          {activeSection === 'editor' ? (
+            <CodeEditorWorkspace
+              tabs={editorTabs}
+              activeTabKey={activeEditorTabKey}
+              activeLocationId={activeLocation?.id || ''}
+              activeLocationLabel={activeLocation?.label || 'VPS Workspace'}
+              humanReadableSizes={humanReadableSizes}
+              onSelectTab={(key) => setActiveEditorTabKey(key)}
+              onCloseTab={handleCloseEditorTab}
+              onUpdateTab={handleUpdateEditorTab}
+              onSaveTab={handleSaveEditorTab}
+              onSaveAll={handleSaveAllEditorTabs}
+              onOpenEntryInTab={openInEditor}
+              onInspectEntry={(entry) => setPreviewState({ entry, tab: 'details' })}
+              onBackToFiles={() => setActiveSection('files')}
+              onNewFileClick={() => setPromptState({ kind: 'new-file' })}
+            />
+          ) : activeSection === 'settings' && config ? (
             <SettingsView
               config={config}
               mounts={mounts}
@@ -1420,10 +1623,11 @@ export default function App() {
         aria-label="Mobile navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-safe"
       >
-        <div className="grid grid-cols-4 h-14 items-center">
+        <div className="grid grid-cols-5 h-14 items-center">
           {(
             [
               { id: 'files', label: 'Files', icon: HardDrive },
+              { id: 'editor', label: 'Editor', icon: FileCode2, badge: editorTabs.length },
               { id: 'sync', label: 'Sync', icon: Cloud, badge: syncMap?.pendingCount },
               { id: 'trash', label: 'Trash', icon: Trash2, badge: stats?.trash.trashCount },
               { id: 'settings', label: 'Settings', icon: Settings },
@@ -1635,7 +1839,7 @@ export default function App() {
           onSubmit={async (name) => {
             const res = await api.createFile(currentPath, name, '', activeLocation?.id);
             await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
-            setPreviewState({ entry: res.entry, tab: 'editor' });
+            openInEditor(res.entry);
           }}
         />
       )}

@@ -208,7 +208,7 @@ export interface SystemStats {
   };
 }
 
-export type ActiveSection = 'files' | 'recent' | 'starred' | 'sync' | 'trash' | 'settings';
+export type ActiveSection = 'files' | 'editor' | 'recent' | 'starred' | 'sync' | 'trash' | 'settings';
 export type ViewMode = 'list' | 'compact' | 'grid';
 export type SortField = 'name' | 'size' | 'mtimeMs';
 export type SortOrder = 'asc' | 'desc';

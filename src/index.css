@@ -60,6 +60,13 @@
   padding-bottom: max(env(safe-area-inset-bottom, 0px), 0.25rem);
 }
 
+.strata-editor-layer {
+  font-variant-ligatures: none;
+  font-kerning: none;
+  letter-spacing: 0;
+  word-spacing: 0;
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
