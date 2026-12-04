@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlignJustify,
   Archive,
   ArrowLeft,
   ChevronRight,
   ClipboardPaste,
-  Clock,
   Cloud,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   FilePlus2,
   FolderInput,
   FolderPlus,
@@ -15,10 +17,12 @@ import {
   LayoutGrid,
   List,
   Lock,
+  LogOut,
   Menu,
   RefreshCw,
   Scissors,
   Search,
+  Settings,
   Trash2,
   Upload,
   X,
@@ -29,6 +33,7 @@ import { FileBrowser } from './components/FileBrowser';
 import { FilePreviewEditor } from './components/FilePreviewEditor';
 import { MoveCopyModal } from './components/MoveCopyModal';
 import { PromptModal } from './components/PromptModal';
+import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
 import { TrashView } from './components/TrashView';
 import { api, setAccessToken } from './lib/api';
@@ -36,12 +41,15 @@ import { getParentPath, splitBreadcrumbs } from './lib/format';
 import type {
   ActiveSection,
   ClipboardState,
+  ConflictBehavior,
   FileCategory,
   FileEntry,
   FolderTreeNode,
+  MountHealth,
   PrimarySyncMap,
   SortField,
   SortOrder,
+  StrataConfig,
   SystemStats,
   ToastNotice,
   TrashItem,
@@ -54,28 +62,63 @@ type PromptState =
   | { kind: 'rename'; entry: FileEntry }
   | { kind: 'compress'; paths: string[] };
 
+type ConflictPrompt = {
+  message: string;
+  onResolve: (choice: 'overwrite' | 'auto-rename') => Promise<void>;
+};
+
+const FOLDER_VIEW_STORAGE_KEY = 'strata_folder_view_memory_v1';
+
+function readFolderViewMemory(): Record<string, ViewMode> {
+  try {
+    const raw = localStorage.getItem(FOLDER_VIEW_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, ViewMode>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveFolderViewMemory(key: string, mode: ViewMode): void {
+  try {
+    const current = readFolderViewMemory();
+    current[key] = mode;
+    localStorage.setItem(FOLDER_VIEW_STORAGE_KEY, JSON.stringify(current));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export default function App() {
-  // Theme state synced cleanly with <html class="dark">
-  const [darkMode, setDarkMode] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
-  });
+  // Persistent server-backed config & live mount health
+  const [config, setConfig] = useState<StrataConfig | null>(null);
+  const [mounts, setMounts] = useState<MountHealth[]>([]);
+
+  // Theme & Accent synced from strata.config.json (plus instant sidebar toggle)
+  const [darkMode, setDarkMode] = useState<boolean>(true);
+  const [accentColor, setAccentColor] = useState<string>('#2563eb');
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
 
-  // Optional VPS access token gate (only active when STRATA_ACCESS_TOKEN is set on server)
+  useEffect(() => {
+    document.documentElement.style.setProperty('--strata-accent', accentColor);
+  }, [accentColor]);
+
+  // Auth gate state (env-token or scrypt Password/PIN lock)
   const [authLocked, setAuthLocked] = useState(false);
-  const [tokenInput, setTokenInput] = useState('');
+  const [authMode, setAuthMode] = useState<'env-token' | 'password' | 'none'>('none');
+  const [passwordInput, setPasswordInput] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
 
-  // Navigation & view state
+  // Navigation & browsing state
   const [activeSection, setActiveSection] = useState<ActiveSection>('files');
+  const [activeLocationId, setActiveLocationId] = useState<string>('');
   const [currentPath, setCurrentPath] = useState<string>('');
   const [viewMode, setViewMode] = useState<ViewMode>('list');
   const [sortField, setSortField] = useState<SortField>('name');
   const [sortOrder, setSortOrder] = useState<SortOrder>('asc');
+  const [showHiddenOverride, setShowHiddenOverride] = useState<boolean | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<'all' | FileCategory>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -100,12 +143,30 @@ export default function App() {
   // Modals & sheets
   const [actionSheetEntry, setActionSheetEntry] = useState<FileEntry | null>(null);
   const [previewState, setPreviewState] = useState<{ entry: FileEntry; tab: 'editor' | 'details' } | null>(null);
-  const [moveCopyState, setMoveCopyState] = useState<{ mode: 'move' | 'copy'; paths: string[] } | null>(null);
+  const [moveCopyState, setMoveCopyState] = useState<{
+    mode: 'move' | 'copy';
+    sourceLocationId: string;
+    paths: string[];
+  } | null>(null);
   const [promptState, setPromptState] = useState<PromptState | null>(null);
+  const [conflictPrompt, setConflictPrompt] = useState<ConflictPrompt | null>(null);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
+
+  const locations = config?.locations ?? [];
+  const activeLocation = useMemo(
+    () => locations.find((l) => l.id === activeLocationId) ?? locations[0] ?? null,
+    [locations, activeLocationId]
+  );
+
+  const effectiveShowHidden = showHiddenOverride ?? config?.interface.showHiddenFiles ?? false;
+  const humanReadableSizes = config?.interface.humanReadableSizes ?? true;
+  const timeFormat = config?.interface.timeFormat ?? '24h';
+  const timestampStyle = config?.interface.timestampStyle ?? 'relative';
+  const foldersFirst = config?.interface.foldersFirst ?? true;
+  const isReadOnlyLocation = activeSection === 'files' && Boolean(activeLocation?.readOnly);
 
   const notify = useCallback(
     (
@@ -125,28 +186,89 @@ export default function App() {
     []
   );
 
-  const refreshMetadata = useCallback(async () => {
-    try {
-      const [treeRes, statsRes] = await Promise.all([api.getFolderTree(), api.getSystemStats()]);
-      setFolderTree(treeRes.tree);
-      setStats(statsRes);
-    } catch (err) {
-      if ((err as { status?: number })?.status === 401 || (err as { status?: number })?.status === 403) {
-        setAuthLocked(true);
-      }
+  const applyConfigToUi = useCallback((nextCfg: StrataConfig, isInitial: boolean = false) => {
+    setConfig(nextCfg);
+    setDarkMode(nextCfg.interface.theme === 'dark');
+    setAccentColor(nextCfg.interface.accentColor || '#2563eb');
+    setShowHiddenOverride(null);
+
+    if (isInitial) {
+      setViewMode(nextCfg.interface.defaultViewMode);
+      setSortField(nextCfg.interface.defaultSortField);
+      setSortOrder(nextCfg.interface.defaultSortOrder);
     }
+
+    setActiveLocationId((prev) => {
+      if (prev && nextCfg.locations.some((l) => l.id === prev)) return prev;
+      return nextCfg.locations[0]?.id ?? '';
+    });
   }, []);
 
+  const loadSettingsAndStats = useCallback(
+    async (isInitial: boolean = false) => {
+      try {
+        const [settingsRes, statsRes] = await Promise.all([api.getSettings(), api.getSystemStats()]);
+        applyConfigToUi(settingsRes.config, isInitial);
+        setMounts(settingsRes.mounts);
+        setStats(statsRes);
+      } catch (err) {
+        const status = (err as { status?: number })?.status;
+        if (status === 401 || status === 403) {
+          setAuthLocked(true);
+        }
+      }
+    },
+    [applyConfigToUi]
+  );
+
+  const refreshTreeAndStats = useCallback(
+    async (locId?: string) => {
+      const targetLoc = locId || activeLocation?.id;
+      try {
+        const [treeRes, statsRes] = await Promise.all([
+          targetLoc ? api.getFolderTree(targetLoc) : Promise.resolve({ tree: null }),
+          api.getSystemStats(),
+        ]);
+        if (treeRes.tree) setFolderTree(treeRes.tree);
+        setStats(statsRes);
+        setMounts(statsRes.mounts);
+      } catch (err) {
+        const status = (err as { status?: number })?.status;
+        if (status === 401 || status === 403) setAuthLocked(true);
+      }
+    },
+    [activeLocation?.id]
+  );
+
+  // Sync per-folder view memory when navigating folders
+  useEffect(() => {
+    if (!config || activeSection !== 'files' || !activeLocation) return;
+    if (config.interface.rememberFolderView) {
+      const mem = readFolderViewMemory();
+      const key = `${activeLocation.id}::${currentPath}`;
+      setViewMode(mem[key] ?? config.interface.defaultViewMode);
+    }
+  }, [config, activeSection, activeLocation, currentPath]);
+
+  const handleSetViewMode = (mode: ViewMode) => {
+    setViewMode(mode);
+    if (config?.interface.rememberFolderView && activeLocation && activeSection === 'files') {
+      saveFolderViewMemory(`${activeLocation.id}::${currentPath}`, mode);
+    }
+  };
+
   const loadCurrentView = useCallback(async () => {
+    if (activeSection === 'settings' || activeSection === 'sync') {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       if (activeSection === 'trash') {
         const res = await api.listTrash();
         setTrashItems(res.items);
-      } else if (activeSection === 'sync') {
-        // CloudSyncHub manages its own detailed state; refresh stats/tree in background
       } else if (searchQuery.trim()) {
-        const res = await api.searchFiles(searchQuery.trim(), categoryFilter);
+        const res = await api.searchFiles(searchQuery.trim(), categoryFilter, activeLocation?.id);
         setEntries(res.entries);
       } else if (activeSection === 'starred') {
         const res = await api.listStarred();
@@ -156,8 +278,8 @@ export default function App() {
         const res = await api.listRecent();
         setEntries(res.entries);
         setSyncMap(res.syncMap);
-      } else {
-        const res = await api.listFiles(currentPath);
+      } else if (activeLocation) {
+        const res = await api.listFiles(currentPath, activeLocation.id, effectiveShowHidden);
         setEntries(res.entries);
         setSyncMap(res.syncMap);
       }
@@ -166,40 +288,49 @@ export default function App() {
       if (status === 401 || status === 403) {
         setAuthLocked(true);
       } else {
+        setEntries([]);
         notify(err instanceof Error ? err.message : 'Failed to load files', 'error');
       }
     } finally {
       setLoading(false);
     }
-  }, [activeSection, currentPath, searchQuery, categoryFilter, notify]);
+  }, [activeSection, activeLocation, currentPath, searchQuery, categoryFilter, effectiveShowHidden, notify]);
 
-  // Initial check for optional VPS access token lock
+  // Startup auth & settings check
   useEffect(() => {
     api
       .getAuthStatus()
       .then((res) => {
+        setAuthMode(res.authMode);
+        setDarkMode(res.theme === 'dark');
+        if (res.accentColor) setAccentColor(res.accentColor);
         if (res.authRequired) {
           setAuthLocked(true);
         } else {
-          refreshMetadata();
+          loadSettingsAndStats(true);
         }
       })
       .catch(() => {
-        refreshMetadata();
+        loadSettingsAndStats(true);
       });
-  }, [refreshMetadata]);
+  }, [loadSettingsAndStats]);
 
   useEffect(() => {
-    if (!authLocked) {
+    if (!authLocked && config) {
       loadCurrentView();
     }
-  }, [authLocked, loadCurrentView]);
+  }, [authLocked, config, loadCurrentView]);
 
-  // Clear selection when changing directory or section
+  useEffect(() => {
+    if (!authLocked && activeLocation?.id) {
+      refreshTreeAndStats(activeLocation.id);
+    }
+  }, [authLocked, activeLocation?.id, refreshTreeAndStats]);
+
   useEffect(() => {
     setSelectedPaths(new Set());
     setLastSelectedPath(null);
-  }, [activeSection, currentPath]);
+  }, [activeSection, activeLocationId, currentPath]);
 
   const sortedEntries = useMemo(() => {
     let list = entries;
@@ -208,7 +339,7 @@ export default function App() {
     }
 
     const sorted = [...list].sort((a, b) => {
-      if (activeSection === 'files' && !searchQuery.trim() && a.isDirectory !== b.isDirectory) {
+      if (foldersFirst && activeSection === 'files' && !searchQuery.trim() && a.isDirectory !== b.isDirectory) {
         return a.isDirectory ? -1 : 1;
       }
       let cmp = 0;
@@ -223,7 +354,7 @@ export default function App() {
     });
 
     return sorted;
-  }, [entries, categoryFilter, searchQuery, sortField, sortOrder, activeSection]);
+  }, [entries, categoryFilter, searchQuery, sortField, sortOrder, activeSection, foldersFirst]);
 
   const handleSort = (field: SortField) => {
     if (sortField === field) {
@@ -266,6 +397,7 @@ export default function App() {
   const handleOpenEntry = (entry: FileEntry) => {
     if (entry.isDirectory) {
       setActiveSection('files');
+      setActiveLocationId(entry.locationId);
       setSearchQuery('');
       setCategoryFilter('all');
       setCurrentPath(entry.path);
@@ -278,92 +410,173 @@ export default function App() {
   };
 
   const handleMoveEntries = useCallback(
-    async (paths: string[], destination: string) => {
-      const res = await api.moveEntries(paths, destination);
-      setSelectedPaths(new Set());
-      setClipboard((prev) => (prev?.mode === 'cut' ? null : prev));
-      await Promise.all([loadCurrentView(), refreshMetadata()]);
-      if (res.moved.length > 0) {
-        notify(
-          `Moved ${res.moved.length} ${res.moved.length === 1 ? 'item' : 'items'} to /${destination || ''}`,
-          'success'
-        );
+    async (
+      paths: string[],
+      destLocationId: string,
+      destination: string,
+      sourceLocationId?: string,
+      conflictOverride?: ConflictBehavior
+    ) => {
+      const srcLocId = sourceLocationId ?? activeLocation?.id ?? '';
+      try {
+        const res = await api.moveEntries(paths, destination, {
+          sourceLocationId: srcLocId,
+          destLocationId,
+          conflictBehavior: conflictOverride,
+        });
+        setSelectedPaths(new Set());
+        setClipboard((prev) => (prev?.mode === 'cut' ? null : prev));
+        await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
+        if (res.moved.length > 0) {
+          const destLabel = locations.find((l) => l.id === destLocationId)?.label || 'folder';
+          notify(
+            `Moved ${res.moved.length} ${res.moved.length === 1 ? 'item' : 'items'} to ${destLabel}: /${destination || ''}`,
+            'success'
+          );
+        }
+      } catch (err) {
+        if ((err as { conflict?: boolean })?.conflict) {
+          setConflictPrompt({
+            message: err instanceof Error ? err.message : 'Item already exists at destination.',
+            onResolve: async (choice) => {
+              await handleMoveEntries(paths, destLocationId, destination, srcLocId, choice);
+            },
+          });
+          return;
+        }
+        throw err;
       }
     },
-    [loadCurrentView, refreshMetadata, notify]
+    [activeLocation?.id, locations, loadCurrentView, refreshTreeAndStats, notify]
   );
 
   const handleCopyEntries = useCallback(
-    async (paths: string[], destination: string) => {
-      const res = await api.copyEntries(paths, destination);
-      setSelectedPaths(new Set());
-      await Promise.all([loadCurrentView(), refreshMetadata()]);
-      if (res.copied.length > 0) {
-        notify(
-          `Copied ${res.copied.length} ${res.copied.length === 1 ? 'item' : 'items'} to /${destination || ''}`,
-          'success'
-        );
+    async (
+      paths: string[],
+      destLocationId: string,
+      destination: string,
+      sourceLocationId?: string,
+      conflictOverride?: ConflictBehavior
+    ) => {
+      const srcLocId = sourceLocationId ?? activeLocation?.id ?? '';
+      try {
+        const res = await api.copyEntries(paths, destination, {
+          sourceLocationId: srcLocId,
+          destLocationId,
+          conflictBehavior: conflictOverride,
+        });
+        setSelectedPaths(new Set());
+        await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
+        if (res.copied.length > 0) {
+          const destLabel = locations.find((l) => l.id === destLocationId)?.label || 'folder';
+          notify(
+            `Copied ${res.copied.length} ${res.copied.length === 1 ? 'item' : 'items'} to ${destLabel}: /${destination || ''}`,
+            'success'
+          );
+        }
+      } catch (err) {
+        if ((err as { conflict?: boolean })?.conflict) {
+          setConflictPrompt({
+            message: err instanceof Error ? err.message : 'Item already exists at destination.',
+            onResolve: async (choice) => {
+              await handleCopyEntries(paths, destLocationId, destination, srcLocId, choice);
+            },
+          });
+          return;
+        }
+        throw err;
       }
     },
-    [loadCurrentView, refreshMetadata, notify]
+    [activeLocation?.id, locations, loadCurrentView, refreshTreeAndStats, notify]
   );
 
   const handleDeleteEntries = useCallback(
-    async (paths: string[]) => {
+    async (paths: string[], locationIdOverride?: string) => {
       if (paths.length === 0) return;
+      const locId = locationIdOverride ?? activeLocation?.id;
       try {
-        const res = await api.deleteEntries(paths);
-        const ids = res.trashed.map((t) => t.id);
+        const res = await api.deleteEntries(paths, locId);
         setSelectedPaths(new Set());
-        await Promise.all([loadCurrentView(), refreshMetadata()]);
-        notify(
-          `Moved ${ids.length} ${ids.length === 1 ? 'item' : 'items'} to Trash`,
-          'neutral',
-          {
-            label: 'Undo',
-            action: async () => {
-              await api.restoreTrash(ids);
-              await Promise.all([loadCurrentView(), refreshMetadata()]);
-              notify('Restored from Trash', 'success');
-            },
-          }
-        );
+        await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
+
+        if (res.trashed.length > 0) {
+          const ids = res.trashed.map((t) => t.id);
+          notify(
+            `Moved ${ids.length} ${ids.length === 1 ? 'item' : 'items'} to Trash`,
+            'neutral',
+            {
+              label: 'Undo',
+              action: async () => {
+                await api.restoreTrash(ids);
+                await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
+                notify('Restored from Trash', 'success');
+              },
+            }
+          );
+        } else if (res.deletedDirectly.length > 0) {
+          notify(
+            `Deleted ${res.deletedDirectly.length} ${res.deletedDirectly.length === 1 ? 'item' : 'items'} directly (Trash disabled for this mount)`,
+            'neutral'
+          );
+        }
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Delete failed', 'error');
       }
     },
-    [loadCurrentView, refreshMetadata, notify]
+    [activeLocation?.id, loadCurrentView, refreshTreeAndStats, notify]
   );
 
   const handlePasteHere = useCallback(async () => {
-    if (!clipboard || activeSection !== 'files') return;
+    if (!clipboard || activeSection !== 'files' || !activeLocation) return;
+    if (activeLocation.readOnly) {
+      notify(`"${activeLocation.label}" is Read-Only.`, 'error');
+      return;
+    }
     try {
       if (clipboard.mode === 'cut') {
-        await handleMoveEntries(clipboard.paths, currentPath);
+        await handleMoveEntries(clipboard.paths, activeLocation.id, currentPath, clipboard.sourceLocationId);
       } else {
-        await handleCopyEntries(clipboard.paths, currentPath);
+        await handleCopyEntries(clipboard.paths, activeLocation.id, currentPath, clipboard.sourceLocationId);
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Paste failed', 'error');
     }
-  }, [clipboard, activeSection, currentPath, handleMoveEntries, handleCopyEntries, notify]);
+  }, [clipboard, activeSection, activeLocation, currentPath, handleMoveEntries, handleCopyEntries, notify]);
 
   const handleUploadFiles = useCallback(
-    async (files: File[]) => {
-      if (files.length === 0) return;
+    async (files: File[], conflictOverride?: ConflictBehavior) => {
+      if (files.length === 0 || !activeLocation) return;
+      if (activeLocation.readOnly) {
+        notify(`Uploads are disabled on Read-Only location "${activeLocation.label}".`, 'error');
+        return;
+      }
       const targetDir = activeSection === 'files' ? currentPath : '';
       setUploadProgress(5);
       try {
-        const res = await api.uploadFiles(targetDir, files, (pct) => setUploadProgress(pct));
+        const res = await api.uploadFiles(targetDir, files, {
+          locationId: activeLocation.id,
+          chunkSizeMb: config?.transfers.chunkSizeMb ?? 10,
+          conflictBehavior: conflictOverride,
+          onProgress: (pct) => setUploadProgress(pct),
+        });
         notify(`Uploaded ${res.uploaded.length} ${res.uploaded.length === 1 ? 'file' : 'files'}`, 'success');
-        await Promise.all([loadCurrentView(), refreshMetadata()]);
+        await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
       } catch (err) {
-        notify(err instanceof Error ? err.message : 'Upload failed', 'error');
+        if ((err as { conflict?: boolean })?.conflict) {
+          setConflictPrompt({
+            message: err instanceof Error ? err.message : 'A file with that name already exists.',
+            onResolve: async (choice) => {
+              await handleUploadFiles(files, choice);
+            },
+          });
+        } else {
+          notify(err instanceof Error ? err.message : 'Upload failed', 'error');
+        }
       } finally {
         setTimeout(() => setUploadProgress(null), 400);
       }
     },
-    [activeSection, currentPath, loadCurrentView, refreshMetadata, notify]
+    [activeSection, activeLocation, currentPath, config?.transfers.chunkSizeMb, loadCurrentView, refreshTreeAndStats, notify]
   );
 
   const handleQuickCloudSync = async () => {
@@ -372,7 +585,7 @@ export default function App() {
     try {
       const res = await api.runSync(syncMap.remoteId);
       notify(res.historyEntry.message, 'success');
-      await Promise.all([loadCurrentView(), refreshMetadata()]);
+      await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Cloud sync failed', 'error');
     } finally {
@@ -380,35 +593,36 @@ export default function App() {
     }
   };
 
-  // Keyboard shortcuts for desktop power-user speed
+  // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (previewState || promptState || moveCopyState || actionSheetEntry) return;
-      if (activeSection === 'sync' || activeSection === 'trash') return;
+      if (previewState || promptState || moveCopyState || actionSheetEntry || conflictPrompt) return;
+      if (activeSection === 'sync' || activeSection === 'trash' || activeSection === 'settings') return;
 
       const mod = e.metaKey || e.ctrlKey;
       const selArr = Array.from(selectedPaths);
+      const srcLocId = activeLocation?.id || '';
 
       if (mod && e.key.toLowerCase() === 'a') {
         e.preventDefault();
         setSelectedPaths(new Set(sortedEntries.map((x) => x.path)));
-      } else if (mod && e.key.toLowerCase() === 'x' && selArr.length > 0) {
+      } else if (mod && e.key.toLowerCase() === 'x' && selArr.length > 0 && !isReadOnlyLocation) {
         e.preventDefault();
-        setClipboard({ mode: 'cut', paths: selArr });
+        setClipboard({ mode: 'cut', sourceLocationId: srcLocId, paths: selArr });
         notify(`Cut ${selArr.length} ${selArr.length === 1 ? 'item' : 'items'} — navigate and press Paste`, 'neutral');
       } else if (mod && e.key.toLowerCase() === 'c' && selArr.length > 0) {
         e.preventDefault();
-        setClipboard({ mode: 'copy', paths: selArr });
+        setClipboard({ mode: 'copy', sourceLocationId: srcLocId, paths: selArr });
         notify(`Copied ${selArr.length} ${selArr.length === 1 ? 'item' : 'items'} to clipboard`, 'neutral');
-      } else if (mod && e.key.toLowerCase() === 'v' && clipboard && activeSection === 'files') {
+      } else if (mod && e.key.toLowerCase() === 'v' && clipboard && activeSection === 'files' && !isReadOnlyLocation) {
         e.preventDefault();
         handlePasteHere();
-      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selArr.length > 0) {
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selArr.length > 0 && !isReadOnlyLocation) {
         e.preventDefault();
         handleDeleteEntries(selArr);
-      } else if (e.key === 'F2' && selArr.length === 1) {
+      } else if (e.key === 'F2' && selArr.length === 1 && !isReadOnlyLocation) {
         const match = sortedEntries.find((x) => x.path === selArr[0]);
         if (match) {
           e.preventDefault();
@@ -426,10 +640,13 @@ export default function App() {
     sortedEntries,
     clipboard,
     activeSection,
+    activeLocation?.id,
+    isReadOnlyLocation,
     previewState,
     promptState,
     moveCopyState,
     actionSheetEntry,
+    conflictPrompt,
     handleDeleteEntries,
     handlePasteHere,
     notify,
@@ -438,16 +655,22 @@ export default function App() {
   const handleUnlockSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
-    setAccessToken(tokenInput);
     try {
-      await api.getSystemStats();
+      const res = await api.login(passwordInput);
+      if (res.token) setAccessToken(res.token);
       setAuthLocked(false);
-      setTokenInput('');
-      await Promise.all([loadCurrentView(), refreshMetadata()]);
-    } catch {
+      setPasswordInput('');
+      await loadSettingsAndStats(true);
+    } catch (err) {
       setAccessToken(null);
-      setAuthError('Invalid access token.');
+      setAuthError(err instanceof Error ? err.message : 'Authentication failed.');
     }
+  };
+
+  const handleLockWorkspace = async () => {
+    await api.logout().catch(() => {});
+    setAccessToken(null);
+    setAuthLocked(true);
   };
 
   if (authLocked) {
@@ -458,26 +681,30 @@ export default function App() {
           className="w-full max-w-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4"
         >
           <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-lg bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center">
+            <div className="w-9 h-9 rounded-lg accent-soft accent-text flex items-center justify-center">
               <Lock size={18} />
             </div>
             <div>
               <h1 className="text-base font-bold text-slate-900 dark:text-slate-100">Strata VPS Access</h1>
-              <p className="text-xs text-slate-500 dark:text-slate-400">Enter your server access token</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {authMode === 'env-token'
+                  ? 'Enter your server access token'
+                  : 'Enter your Strata Password or PIN'}
+              </p>
             </div>
           </div>
           <input
             type="password"
             autoFocus
-            value={tokenInput}
-            onChange={(e) => setTokenInput(e.target.value)}
-            placeholder="STRATA_ACCESS_TOKEN"
+            value={passwordInput}
+            onChange={(e) => setPasswordInput(e.target.value)}
+            placeholder={authMode === 'env-token' ? 'STRATA_ACCESS_TOKEN' : 'Password or PIN'}
             className="w-full h-11 px-3.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
           />
           {authError && <p className="text-xs text-red-600 dark:text-red-400">{authError}</p>}
           <button
             type="submit"
-            className="w-full h-11 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium transition-colors"
+            className="w-full h-11 rounded-lg accent-bg text-white text-sm font-medium transition-colors"
           >
             Unlock workspace
           </button>
@@ -486,32 +713,36 @@ export default function App() {
     );
   }
 
-  const breadcrumbs = splitBreadcrumbs(currentPath);
+  const breadcrumbs = splitBreadcrumbs(currentPath, activeLocation?.label || 'Location');
   const selectedArr = Array.from(selectedPaths);
-  const cutSet = new Set(clipboard?.mode === 'cut' ? clipboard.paths : []);
+  const cutSet = new Set(
+    clipboard?.mode === 'cut' && clipboard.sourceLocationId === activeLocation?.id ? clipboard.paths : []
+  );
 
   const sectionTitle =
     activeSection === 'files'
-      ? breadcrumbs[breadcrumbs.length - 1]?.label || 'VPS Root'
+      ? breadcrumbs[breadcrumbs.length - 1]?.label || activeLocation?.label || 'Files'
       : activeSection === 'recent'
         ? 'Recent Files'
         : activeSection === 'starred'
           ? 'Starred'
           : activeSection === 'sync'
             ? 'Cloud Sync'
-            : 'Trash';
+            : activeSection === 'settings'
+              ? 'Settings'
+              : 'Trash';
 
   return (
     <div
       className="min-h-screen flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
       onDragEnter={(e) => {
-        if (e.dataTransfer.types.includes('Files')) {
+        if (!isReadOnlyLocation && activeSection === 'files' && e.dataTransfer.types.includes('Files')) {
           dragDepthRef.current++;
           setDragUploadActive(true);
         }
       }}
       onDragOver={(e) => {
-        if (e.dataTransfer.types.includes('Files')) {
+        if (!isReadOnlyLocation && activeSection === 'files' && e.dataTransfer.types.includes('Files')) {
           e.preventDefault();
         }
       }}
@@ -529,12 +760,12 @@ export default function App() {
           e.preventDefault();
           dragDepthRef.current = 0;
           setDragUploadActive(false);
+          if (isReadOnlyLocation || activeSection !== 'files') return;
           const dropped = Array.from(e.dataTransfer.files);
           if (dropped.length > 0) handleUploadFiles(dropped);
         }
       }}
     >
-      {/* Hidden multi-file input */}
       <input
         ref={fileInputRef}
         type="file"
@@ -547,34 +778,38 @@ export default function App() {
         }}
       />
 
-      {/* Sidebar (desktop fixed + mobile drawer) */}
       <Sidebar
         activeSection={activeSection}
+        activeLocationId={activeLocation?.id || ''}
         currentPath={currentPath}
+        locations={locations}
         folderTree={folderTree}
+        mounts={mounts}
         stats={stats}
         pendingSyncCount={syncMap?.pendingCount ?? 0}
         darkMode={darkMode}
+        humanReadableSizes={humanReadableSizes}
         onToggleDark={() => setDarkMode((d) => !d)}
         onNavigateSection={(sec) => {
           setActiveSection(sec);
           setSearchQuery('');
         }}
-        onNavigateFolder={(path) => {
+        onSelectLocation={(locId, path = '') => {
           setActiveSection('files');
+          setActiveLocationId(locId);
           setCurrentPath(path);
           setSearchQuery('');
         }}
-        onDropPathsToFolder={(paths, dest) => handleMoveEntries(paths, dest)}
+        onDropPathsToLocation={(paths, destLocId, destFolder) =>
+          handleMoveEntries(paths, destLocId, destFolder, activeLocation?.id)
+        }
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
 
-      {/* Main Content Shell */}
       <div className="flex-1 min-w-0 flex flex-col pb-20 lg:pb-6">
-        {/* Sticky Top Header (52px on mobile, 56px on desktop — respects 15% mobile sticky cap) */}
+        {/* Sticky Top Bar (52px mobile / 56px desktop) */}
         <header className="sticky top-0 z-30 h-[52px] lg:h-14 px-3 lg:px-6 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
-          {/* Left Zone: Mobile menu/back + Desktop Breadcrumbs */}
           <div className="flex items-center gap-2 min-w-0 flex-1">
             {activeSection === 'files' && currentPath ? (
               <button
@@ -596,12 +831,10 @@ export default function App() {
               </button>
             )}
 
-            {/* Mobile concise title */}
             <h1 className="lg:hidden text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
               {sectionTitle}
             </h1>
 
-            {/* Desktop interactive breadcrumbs (supports drag-and-drop onto any ancestor!) */}
             <nav aria-label="Breadcrumb" className="hidden lg:flex items-center gap-1 min-w-0 overflow-x-auto">
               {activeSection === 'files' ? (
                 breadcrumbs.map((crumb, idx) => {
@@ -617,7 +850,7 @@ export default function App() {
                           setSearchQuery('');
                         }}
                         onDragOver={(e) => {
-                          if (!e.dataTransfer.types.includes('application/x-strata-paths')) return;
+                          if (isReadOnlyLocation || !e.dataTransfer.types.includes('application/x-strata-paths')) return;
                           e.preventDefault();
                           setBreadcrumbDropTarget(crumb.path);
                         }}
@@ -625,18 +858,19 @@ export default function App() {
                         onDrop={(e) => {
                           e.preventDefault();
                           setBreadcrumbDropTarget(null);
+                          if (isReadOnlyLocation || !activeLocation) return;
                           const raw = e.dataTransfer.getData('application/x-strata-paths');
                           if (!raw) return;
                           try {
                             const paths = JSON.parse(raw) as string[];
-                            if (paths.length > 0) handleMoveEntries(paths, crumb.path);
+                            if (paths.length > 0) handleMoveEntries(paths, activeLocation.id, crumb.path, activeLocation.id);
                           } catch {
                             // ignore
                           }
                         }}
                         className={`px-2 py-1 rounded-md text-sm whitespace-nowrap transition-colors ${
                           isDrop
-                            ? 'bg-blue-100 text-blue-800 ring-1 ring-blue-500 dark:bg-blue-500/25 dark:text-blue-200'
+                            ? 'accent-soft accent-text ring-1 accent-border'
                             : isLast
                               ? 'font-semibold text-slate-900 dark:text-slate-100'
                               : 'text-slate-500 hover:text-slate-900 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-100 dark:hover:bg-slate-800'
@@ -652,19 +886,23 @@ export default function App() {
                   {sectionTitle}
                 </span>
               )}
+              {activeSection === 'files' && activeLocation && (
+                <span className="ml-2 font-mono text-xs text-slate-400 dark:text-slate-500 truncate hidden xl:inline">
+                  {activeLocation.path}
+                </span>
+              )}
             </nav>
           </div>
 
-          {/* Right Zone: Search (desktop) + Primary Action */}
-          <div className="flex items-center gap-2.5 shrink-0">
-            {activeSection !== 'sync' && activeSection !== 'trash' && (
-              <div className="hidden md:flex items-center relative w-60 lg:w-72">
+          <div className="flex items-center gap-2 shrink-0">
+            {activeSection !== 'sync' && activeSection !== 'trash' && activeSection !== 'settings' && (
+              <div className="hidden md:flex items-center relative w-56 lg:w-64">
                 <Search size={15} className="absolute left-3 text-slate-400 pointer-events-none" />
                 <input
                   type="search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search VPS files..."
+                  placeholder={`Search ${activeLocation?.label || 'files'}...`}
                   className="w-full h-9 pl-9 pr-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white dark:focus:bg-slate-900 transition-colors"
                 />
                 {searchQuery && (
@@ -680,11 +918,23 @@ export default function App() {
               </div>
             )}
 
-            {activeSection === 'sync' ? null : (
+            {config?.security.passwordEnabled && !config.security.envTokenActive && (
+              <button
+                type="button"
+                onClick={handleLockWorkspace}
+                title="Lock Strata session"
+                aria-label="Lock workspace"
+                className="min-h-[38px] min-w-[38px] rounded-lg border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <LogOut size={15} />
+              </button>
+            )}
+
+            {activeSection !== 'sync' && activeSection !== 'settings' && !isReadOnlyLocation && (
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="min-h-[38px] px-3.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors shrink-0"
+                className="min-h-[38px] px-3.5 rounded-lg accent-bg text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors shrink-0"
               >
                 <Upload size={14} />
                 <span>Upload</span>
@@ -693,22 +943,36 @@ export default function App() {
           </div>
         </header>
 
-        {/* Upload progress bar */}
         {uploadProgress !== null && (
           <div className="h-1 bg-slate-200 dark:bg-slate-800 overflow-hidden">
-            <div
-              className="h-full bg-blue-600 transition-all duration-150"
-              style={{ width: `${uploadProgress}%` }}
-            />
+            <div className="h-full accent-bg transition-all duration-150" style={{ width: `${uploadProgress}%` }} />
           </div>
         )}
 
-        {/* Main Workspace Canvas */}
         <main className="flex-1 p-3 sm:p-5 lg:p-6 max-w-[1440px] w-full mx-auto space-y-4">
+          {/* Read-Only Location Notice */}
+          {isReadOnlyLocation && activeLocation && (
+            <div className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 text-xs text-slate-600 dark:text-slate-300">
+              <span className="inline-flex items-center gap-2 font-medium">
+                <Lock size={14} className="text-slate-400" />
+                <span>
+                  <strong>{activeLocation.label}</strong> is locked in Read-Only mode. Uploading, editing, moving, and deleting are disabled.
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveSection('settings')}
+                className="text-xs font-medium accent-text hover:underline whitespace-nowrap shrink-0"
+              >
+                Mount settings
+              </button>
+            </div>
+          )}
+
           {/* Persistent Clipboard Paste Banner */}
-          {clipboard && activeSection === 'files' && (
-            <div className="px-4 py-2.5 rounded-xl bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/30 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2 text-xs font-medium text-blue-900 dark:text-blue-200">
+          {clipboard && activeSection === 'files' && !isReadOnlyLocation && (
+            <div className="px-4 py-2.5 rounded-xl accent-soft border accent-border flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs font-medium accent-text">
                 {clipboard.mode === 'cut' ? <Scissors size={14} /> : <Copy size={14} />}
                 <span>
                   {clipboard.paths.length} {clipboard.paths.length === 1 ? 'item' : 'items'}{' '}
@@ -719,7 +983,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handlePasteHere}
-                  className="min-h-[34px] px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+                  className="min-h-[34px] px-3 rounded-lg accent-bg text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
                 >
                   <ClipboardPaste size={13} />
                   {clipboard.mode === 'cut' ? 'Move here' : 'Paste here'}
@@ -727,7 +991,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setClipboard(null)}
-                  className="min-h-[34px] px-2.5 rounded-lg text-xs text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/20 whitespace-nowrap"
+                  className="min-h-[34px] px-2.5 rounded-lg text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-200/50 dark:hover:bg-slate-800 whitespace-nowrap"
                 >
                   Cancel
                 </button>
@@ -735,10 +999,28 @@ export default function App() {
             </div>
           )}
 
-          {activeSection === 'sync' ? (
+          {activeSection === 'settings' && config ? (
+            <SettingsView
+              config={config}
+              mounts={mounts}
+              onSaved={(nextCfg, nextMounts) => {
+                applyConfigToUi(nextCfg, false);
+                setMounts(nextMounts);
+                setSortField(nextCfg.interface.defaultSortField);
+                setSortOrder(nextCfg.interface.defaultSortOrder);
+                setViewMode(nextCfg.interface.defaultViewMode);
+                refreshTreeAndStats(nextCfg.locations[0]?.id);
+              }}
+              onRefreshMounts={async () => {
+                const res = await api.getSettings();
+                setMounts(res.mounts);
+              }}
+              onNotify={(msg, tone) => notify(msg, tone)}
+            />
+          ) : activeSection === 'sync' ? (
             <CloudSyncHub
               onSyncCompleted={() => {
-                refreshMetadata();
+                refreshTreeAndStats();
                 loadCurrentView();
               }}
               onNotify={(msg, tone) => notify(msg, tone)}
@@ -747,19 +1029,24 @@ export default function App() {
             <TrashView
               items={trashItems}
               loading={loading}
+              humanReadableSizes={humanReadableSizes}
               onRestore={async (ids) => {
-                await api.restoreTrash(ids);
-                await Promise.all([loadCurrentView(), refreshMetadata()]);
-                notify('Restored from Trash', 'success');
+                try {
+                  await api.restoreTrash(ids);
+                  await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
+                  notify('Restored from Trash', 'success');
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : 'Restore failed', 'error');
+                }
               }}
               onDeletePermanent={async (ids) => {
                 await api.deleteTrashPermanently(ids);
-                await Promise.all([loadCurrentView(), refreshMetadata()]);
+                await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
                 notify('Permanently deleted', 'neutral');
               }}
               onEmptyTrash={async () => {
                 await api.emptyTrash();
-                await Promise.all([loadCurrentView(), refreshMetadata()]);
+                await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
                 notify('Trash emptied', 'neutral');
               }}
             />
@@ -767,14 +1054,13 @@ export default function App() {
             <>
               {/* Workspace Action Toolbar */}
               <div className="flex flex-col gap-3">
-                {/* Mobile search input */}
                 <div className="md:hidden relative">
                   <Search size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
                   <input
                     type="search"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search VPS files..."
+                    placeholder={`Search ${activeLocation?.label || 'files'}...`}
                     className="w-full h-10 pl-10 pr-9 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
                   />
                   {searchQuery && (
@@ -789,10 +1075,9 @@ export default function App() {
                   )}
                 </div>
 
-                {/* Desktop & Mobile secondary toolbar */}
                 <div className="flex flex-wrap items-center justify-between gap-2.5">
                   <div className="flex flex-wrap items-center gap-2">
-                    {activeSection === 'files' && (
+                    {activeSection === 'files' && !isReadOnlyLocation && (
                       <>
                         <button
                           type="button"
@@ -813,7 +1098,6 @@ export default function App() {
                       </>
                     )}
 
-                    {/* Category segmented filter */}
                     <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-200/70 dark:bg-slate-800/80 overflow-x-auto max-w-full">
                       {(
                         [
@@ -841,8 +1125,23 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Right utility controls: Quick Sync trigger + View Mode */}
                   <div className="flex items-center gap-2">
+                    {activeSection === 'files' && (
+                      <button
+                        type="button"
+                        onClick={() => setShowHiddenOverride((v) => !(v ?? config?.interface.showHiddenFiles ?? false))}
+                        title={effectiveShowHidden ? 'Hide dotfiles' : 'Show hidden dotfiles'}
+                        className={`min-h-[38px] px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                          effectiveShowHidden
+                            ? 'accent-border accent-soft accent-text'
+                            : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {effectiveShowHidden ? <Eye size={14} /> : <EyeOff size={14} />}
+                        <span className="hidden sm:inline">Dotfiles</span>
+                      </button>
+                    )}
+
                     {syncMap?.remoteId && (
                       <button
                         type="button"
@@ -862,11 +1161,13 @@ export default function App() {
                       </button>
                     )}
 
+                    {/* View mode: Standard List / Compact Table / Grid */}
                     <div className="inline-flex items-center p-0.5 rounded-lg bg-slate-200/70 dark:bg-slate-800/80">
                       <button
                         type="button"
                         aria-label="List view"
-                        onClick={() => setViewMode('list')}
+                        title="Standard list"
+                        onClick={() => handleSetViewMode('list')}
                         className={`min-h-[34px] min-w-[34px] rounded-md flex items-center justify-center transition-colors ${
                           viewMode === 'list'
                             ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
@@ -877,8 +1178,22 @@ export default function App() {
                       </button>
                       <button
                         type="button"
+                        aria-label="Compact table view"
+                        title="Compact table"
+                        onClick={() => handleSetViewMode('compact')}
+                        className={`min-h-[34px] min-w-[34px] rounded-md flex items-center justify-center transition-colors ${
+                          viewMode === 'compact'
+                            ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                            : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        <AlignJustify size={15} />
+                      </button>
+                      <button
+                        type="button"
                         aria-label="Grid view"
-                        onClick={() => setViewMode('grid')}
+                        title="Grid view"
+                        onClick={() => handleSetViewMode('grid')}
                         className={`min-h-[34px] min-w-[34px] rounded-md flex items-center justify-center transition-colors ${
                           viewMode === 'grid'
                             ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
@@ -892,7 +1207,7 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Contextual Multi-Select Action Bar (effortless batch move, copy, zip, delete) */}
+              {/* Contextual Multi-Select Action Bar */}
               {selectedArr.length > 0 && (
                 <div className="px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-slate-800 text-white flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-3 text-xs font-medium tabular-nums">
@@ -909,63 +1224,88 @@ export default function App() {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
+                    {!isReadOnlyLocation && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setMoveCopyState({
+                            mode: 'move',
+                            sourceLocationId: activeLocation?.id || '',
+                            paths: selectedArr,
+                          })
+                        }
+                        className="min-h-[36px] px-3 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <FolderInput size={14} />
+                        Move
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => setMoveCopyState({ mode: 'move', paths: selectedArr })}
-                      className="min-h-[36px] px-3 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-                    >
-                      <FolderInput size={14} />
-                      Move
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setMoveCopyState({ mode: 'copy', paths: selectedArr })}
+                      onClick={() =>
+                        setMoveCopyState({
+                          mode: 'copy',
+                          sourceLocationId: activeLocation?.id || '',
+                          paths: selectedArr,
+                        })
+                      }
                       className="min-h-[36px] px-3 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
                     >
                       <Copy size={14} />
                       Copy
                     </button>
+                    {!isReadOnlyLocation && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setClipboard({
+                              mode: 'cut',
+                              sourceLocationId: activeLocation?.id || '',
+                              paths: selectedArr,
+                            });
+                            setSelectedPaths(new Set());
+                            notify(`Cut ${selectedArr.length} items — open destination and click Move here`, 'neutral');
+                          }}
+                          className="min-h-[36px] px-3 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <Scissors size={14} />
+                          Cut
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPromptState({ kind: 'compress', paths: selectedArr })}
+                          className="min-h-[36px] px-3 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <Archive size={14} />
+                          Zip
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
-                      onClick={() => {
-                        setClipboard({ mode: 'cut', paths: selectedArr });
-                        setSelectedPaths(new Set());
-                        notify(`Cut ${selectedArr.length} items — open target folder and tap Move here`, 'neutral');
-                      }}
-                      className="min-h-[36px] px-3 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-                    >
-                      <Scissors size={14} />
-                      Cut
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPromptState({ kind: 'compress', paths: selectedArr })}
-                      className="min-h-[36px] px-3 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-                    >
-                      <Archive size={14} />
-                      Zip
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => api.downloadBatch(selectedArr).catch((err) => notify(err.message, 'error'))}
+                      onClick={() =>
+                        api.downloadBatch(selectedArr, activeLocation?.id).catch((err) => notify(err.message, 'error'))
+                      }
                       className="min-h-[36px] px-3 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
                     >
                       <Download size={14} />
                       Download
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteEntries(selectedArr)}
-                      className="min-h-[36px] px-3 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-                    >
-                      <Trash2 size={14} />
-                      Delete
-                    </button>
+                    {!isReadOnlyLocation && (
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteEntries(selectedArr)}
+                        className="min-h-[36px] px-3 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <Trash2 size={14} />
+                        Delete
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
 
-              {/* Primary File Browser */}
               <FileBrowser
                 entries={sortedEntries}
                 loading={loading}
@@ -975,19 +1315,29 @@ export default function App() {
                 selectedPaths={selectedPaths}
                 cutPaths={cutSet}
                 syncMap={syncMap}
+                readOnly={isReadOnlyLocation}
+                humanReadableSizes={humanReadableSizes}
+                timeFormat={timeFormat}
+                timestampStyle={timestampStyle}
                 showParentPath={Boolean(searchQuery.trim()) || activeSection !== 'files'}
                 isSearchMode={Boolean(searchQuery.trim())}
                 onSort={handleSort}
                 onToggleSelect={handleToggleSelect}
                 onSelectAll={handleSelectAll}
                 onOpenEntry={handleOpenEntry}
-                onQuickMove={(entry) => setMoveCopyState({ mode: 'move', paths: [entry.path] })}
-                onQuickDelete={(entry) => handleDeleteEntries([entry.path])}
+                onQuickMove={(entry) =>
+                  setMoveCopyState({ mode: 'move', sourceLocationId: entry.locationId, paths: [entry.path] })
+                }
+                onQuickDelete={(entry) => handleDeleteEntries([entry.path], entry.locationId)}
                 onToggleStar={async (entry) => {
                   try {
-                    const res = await api.toggleStar(entry.path);
+                    const res = await api.toggleStar(entry.path, entry.locationId);
                     setEntries((prev) =>
-                      prev.map((e) => (e.path === entry.path ? { ...e, starred: res.starred } : e))
+                      prev.map((e) =>
+                        e.path === entry.path && e.locationId === entry.locationId
+                          ? { ...e, starred: res.starred }
+                          : e
+                      )
                     );
                     if (activeSection === 'starred' && !res.starred) {
                       setEntries((prev) => prev.filter((e) => e.path !== entry.path));
@@ -997,7 +1347,9 @@ export default function App() {
                   }
                 }}
                 onOpenActionSheet={(entry) => setActionSheetEntry(entry)}
-                onDropMove={(paths, dest) => handleMoveEntries(paths, dest)}
+                onDropMove={(paths, dest) => {
+                  if (activeLocation) handleMoveEntries(paths, activeLocation.id, dest, activeLocation.id);
+                }}
                 onCreateFolderClick={() => setPromptState({ kind: 'new-folder' })}
                 onUploadClick={() => fileInputRef.current?.click()}
               />
@@ -1006,7 +1358,7 @@ export default function App() {
         </main>
       </div>
 
-      {/* Mobile Fixed Bottom Navigation Bar (56px height — total mobile chrome <= 13% viewport) */}
+      {/* Mobile Fixed Bottom Navigation Bar (56px height) */}
       <nav
         aria-label="Mobile navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-safe"
@@ -1016,8 +1368,8 @@ export default function App() {
             [
               { id: 'files', label: 'Files', icon: HardDrive },
               { id: 'sync', label: 'Sync', icon: Cloud, badge: syncMap?.pendingCount },
-              { id: 'recent', label: 'Recent', icon: Clock },
-              { id: 'trash', label: 'Trash', icon: Trash2, badge: stats?.storage.trashCount },
+              { id: 'trash', label: 'Trash', icon: Trash2, badge: stats?.trash.trashCount },
+              { id: 'settings', label: 'Settings', icon: Settings },
             ] as Array<{
               id: ActiveSection;
               label: string;
@@ -1036,13 +1388,13 @@ export default function App() {
                   setSearchQuery('');
                 }}
                 className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-                  active ? 'text-blue-600 dark:text-blue-400' : 'text-slate-500 dark:text-slate-400'
+                  active ? 'accent-text' : 'text-slate-500 dark:text-slate-400'
                 }`}
               >
                 <div className="relative">
                   <Icon size={20} strokeWidth={active ? 2.2 : 1.75} />
                   {tab.badge !== undefined && tab.badge > 0 && (
-                    <span className="absolute -top-1 -right-2.5 text-[9px] font-mono font-semibold text-blue-600 dark:text-blue-400 tabular-nums">
+                    <span className="absolute -top-1 -right-2.5 text-[9px] font-mono font-semibold accent-text tabular-nums">
                       {tab.badge}
                     </span>
                   )}
@@ -1057,63 +1409,129 @@ export default function App() {
       {/* External File Drag-and-Drop Overlay */}
       {dragUploadActive && (
         <div className="fixed inset-0 z-50 bg-blue-600/15 backdrop-blur-xs flex items-center justify-center p-6 pointer-events-none">
-          <div className="bg-white dark:bg-slate-900 border-2 border-dashed border-blue-600 rounded-2xl px-10 py-8 text-center shadow-xl">
-            <Upload size={28} className="mx-auto text-blue-600 dark:text-blue-400 mb-2" />
+          <div className="bg-white dark:bg-slate-900 border-2 border-dashed accent-border rounded-2xl px-10 py-8 text-center shadow-xl">
+            <Upload size={28} className="mx-auto accent-text mb-2" />
             <p className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Drop files to upload to /{currentPath || 'VPS Root'}
+              Drop files to upload to {activeLocation?.label}: /{currentPath || ''}
             </p>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Up to 20 files at once · 25 MB per file
+              Chunk size {config?.transfers.chunkSizeMb ?? 10} MB · Max{' '}
+              {config?.transfers.maxFileSizeMb ? `${config.transfers.maxFileSizeMb} MB` : 'Unlimited'}
             </p>
           </div>
         </div>
       )}
 
-      {/* Action Sheet (Mobile Bottom Sheet / Desktop Action Dialog) */}
+      {/* Action Sheet */}
       <ActionSheet
         entry={actionSheetEntry}
+        readOnly={
+          actionSheetEntry
+            ? Boolean(locations.find((l) => l.id === actionSheetEntry.locationId)?.readOnly)
+            : isReadOnlyLocation
+        }
+        trashEnabled={
+          actionSheetEntry
+            ? locations.find((l) => l.id === actionSheetEntry.locationId)?.trashEnabled !== false
+            : true
+        }
+        humanReadableSizes={humanReadableSizes}
         onClose={() => setActionSheetEntry(null)}
         onOpen={handleOpenEntry}
-        onMove={(entry) => setMoveCopyState({ mode: 'move', paths: [entry.path] })}
-        onCopy={(entry) => setMoveCopyState({ mode: 'copy', paths: [entry.path] })}
+        onMove={(entry) =>
+          setMoveCopyState({ mode: 'move', sourceLocationId: entry.locationId, paths: [entry.path] })
+        }
+        onCopy={(entry) =>
+          setMoveCopyState({ mode: 'copy', sourceLocationId: entry.locationId, paths: [entry.path] })
+        }
         onCut={(entry) => {
-          setClipboard({ mode: 'cut', paths: [entry.path] });
-          notify(`Cut "${entry.name}" — open destination folder and tap Move here`, 'neutral');
+          setClipboard({ mode: 'cut', sourceLocationId: entry.locationId, paths: [entry.path] });
+          notify(`Cut "${entry.name}" — open destination folder and click Move here`, 'neutral');
         }}
         onRename={(entry) => setPromptState({ kind: 'rename', entry })}
         onToggleStar={async (entry) => {
-          const res = await api.toggleStar(entry.path);
-          setEntries((prev) => prev.map((e) => (e.path === entry.path ? { ...e, starred: res.starred } : e)));
+          const res = await api.toggleStar(entry.path, entry.locationId);
+          setEntries((prev) =>
+            prev.map((e) =>
+              e.path === entry.path && e.locationId === entry.locationId ? { ...e, starred: res.starred } : e
+            )
+          );
           notify(res.starred ? 'Added to Starred' : 'Removed from Starred', 'neutral');
         }}
         onCompress={(entry) => setPromptState({ kind: 'compress', paths: [entry.path] })}
         onExtract={async (entry) => {
           try {
-            const res = await api.extractArchive(entry.path);
-            await Promise.all([loadCurrentView(), refreshMetadata()]);
+            const res = await api.extractArchive(entry.path, undefined, entry.locationId);
+            await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
             notify(`Extracted ${res.fileCount} files to /${res.extractedTo}`, 'success');
           } catch (err) {
             notify(err instanceof Error ? err.message : 'Extract failed', 'error');
           }
         }}
         onInspect={(entry) => setPreviewState({ entry, tab: 'details' })}
-        onDelete={(entry) => handleDeleteEntries([entry.path])}
+        onDelete={(entry) => handleDeleteEntries([entry.path], entry.locationId)}
       />
 
-      {/* Move / Copy Folder Picker Modal */}
+      {/* Move / Copy Cross-Location Folder Picker */}
       {moveCopyState && (
         <MoveCopyModal
           mode={moveCopyState.mode}
+          sourceLocationId={moveCopyState.sourceLocationId}
           sourcePaths={moveCopyState.paths}
+          locations={locations}
           onClose={() => setMoveCopyState(null)}
-          onConfirm={async (dest) => {
+          onConfirm={async (destLocId, destPath) => {
             if (moveCopyState.mode === 'move') {
-              await handleMoveEntries(moveCopyState.paths, dest);
+              await handleMoveEntries(moveCopyState.paths, destLocId, destPath, moveCopyState.sourceLocationId);
             } else {
-              await handleCopyEntries(moveCopyState.paths, dest);
+              await handleCopyEntries(moveCopyState.paths, destLocId, destPath, moveCopyState.sourceLocationId);
             }
           }}
         />
+      )}
+
+      {/* Duplicate Filename Conflict Dialog (when Conflict Handling is set to "Ask") */}
+      {conflictPrompt && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-4">
+          <div className="fixed inset-0 bg-slate-950/50 backdrop-blur-xs" onClick={() => setConflictPrompt(null)} />
+          <div className="relative z-10 w-full sm:max-w-md bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xl p-5 space-y-4 pb-safe">
+            <div>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">Duplicate filename</h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">{conflictPrompt.message}</p>
+            </div>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConflictPrompt(null)}
+                className="min-h-[40px] px-3.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const fn = conflictPrompt.onResolve;
+                  setConflictPrompt(null);
+                  await fn('auto-rename');
+                }}
+                className="min-h-[40px] px-3.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-xs font-medium text-slate-900 dark:text-slate-100"
+              >
+                Auto-rename
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const fn = conflictPrompt.onResolve;
+                  setConflictPrompt(null);
+                  await fn('overwrite');
+                }}
+                className="min-h-[40px] px-4 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-medium"
+              >
+                Overwrite
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Lightweight Editor / Preview / Inspector Drawer */}
@@ -1121,26 +1539,29 @@ export default function App() {
         <FilePreviewEditor
           entry={previewState.entry}
           initialTab={previewState.tab}
+          readOnly={Boolean(locations.find((l) => l.id === previewState.entry.locationId)?.readOnly)}
+          humanReadableSizes={humanReadableSizes}
+          timeFormat={timeFormat}
           onClose={() => setPreviewState(null)}
           onSaved={() => {
             loadCurrentView();
-            refreshMetadata();
+            refreshTreeAndStats();
           }}
         />
       )}
 
-      {/* Prompt Modals (New Folder, New File, Rename, Compress) */}
+      {/* Prompt Modals */}
       {promptState?.kind === 'new-folder' && (
         <PromptModal
           title="New folder"
-          description={`Create inside /${currentPath || 'VPS Root'}`}
+          description={`Create inside ${activeLocation?.label}: /${currentPath || ''}`}
           label="Folder name"
           placeholder="e.g. staging-configs"
           confirmLabel="Create folder"
           onClose={() => setPromptState(null)}
           onSubmit={async (name) => {
-            await api.createFolder(currentPath, name);
-            await Promise.all([loadCurrentView(), refreshMetadata()]);
+            await api.createFolder(currentPath, name, activeLocation?.id);
+            await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
             notify(`Created folder "${name}"`, 'success');
           }}
         />
@@ -1149,14 +1570,14 @@ export default function App() {
       {promptState?.kind === 'new-file' && (
         <PromptModal
           title="New file"
-          description={`Create inside /${currentPath || 'VPS Root'}`}
+          description={`Create inside ${activeLocation?.label}: /${currentPath || ''}`}
           label="File name"
           placeholder="e.g. Caddyfile or notes.md"
           confirmLabel="Create & edit"
           onClose={() => setPromptState(null)}
           onSubmit={async (name) => {
-            const res = await api.createFile(currentPath, name, '');
-            await Promise.all([loadCurrentView(), refreshMetadata()]);
+            const res = await api.createFile(currentPath, name, '', activeLocation?.id);
+            await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
             setPreviewState({ entry: res.entry, tab: 'editor' });
           }}
         />
@@ -1170,8 +1591,8 @@ export default function App() {
           confirmLabel="Rename"
           onClose={() => setPromptState(null)}
           onSubmit={async (newName) => {
-            await api.renameEntry(promptState.entry.path, newName);
-            await Promise.all([loadCurrentView(), refreshMetadata()]);
+            await api.renameEntry(promptState.entry.path, newName, promptState.entry.locationId);
+            await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
             notify(`Renamed to "${newName}"`, 'success');
           }}
         />
@@ -1187,15 +1608,15 @@ export default function App() {
           onClose={() => setPromptState(null)}
           onSubmit={async (archiveName) => {
             const dest = activeSection === 'files' ? currentPath : '';
-            await api.compressEntries(promptState.paths, dest, archiveName);
+            await api.compressEntries(promptState.paths, dest, archiveName, activeLocation?.id);
             setSelectedPaths(new Set());
-            await Promise.all([loadCurrentView(), refreshMetadata()]);
+            await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
             notify(`Created archive "${archiveName}"`, 'success');
           }}
         />
       )}
 
-      {/* Toast Stack with Undo support */}
+      {/* Toast Stack */}
       {toasts.length > 0 && (
         <div
           aria-live="polite"

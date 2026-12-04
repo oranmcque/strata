@@ -1,16 +1,31 @@
 import { useEffect, useState } from 'react';
-import { ChevronRight, Folder, FolderPlus, X } from 'lucide-react';
+import { ChevronRight, Folder, FolderPlus, Lock, X } from 'lucide-react';
 import { api } from '../lib/api';
-import type { FolderTreeNode } from '../types';
+import type { FolderTreeNode, LocationConfig } from '../types';
+import { LocationIconGlyph } from './SettingsView';
 
 interface MoveCopyModalProps {
   mode: 'move' | 'copy';
+  sourceLocationId: string;
   sourcePaths: string[];
+  locations: LocationConfig[];
   onClose: () => void;
-  onConfirm: (destinationPath: string) => Promise<void>;
+  onConfirm: (destLocationId: string, destinationPath: string) => Promise<void>;
 }
 
-export function MoveCopyModal({ mode, sourcePaths, onClose, onConfirm }: MoveCopyModalProps) {
+export function MoveCopyModal({
+  mode,
+  sourceLocationId,
+  sourcePaths,
+  locations,
+  onClose,
+  onConfirm,
+}: MoveCopyModalProps) {
+  const writableLocations = locations.filter((l) => !l.readOnly);
+  const initialDestLoc =
+    writableLocations.find((l) => l.id === sourceLocationId)?.id ?? writableLocations[0]?.id ?? sourceLocationId;
+
+  const [destLocationId, setDestLocationId] = useState<string>(initialDestLoc);
   const [tree, setTree] = useState<FolderTreeNode | null>(null);
   const [selectedDest, setSelectedDest] = useState<string>('');
   const [expanded, setExpanded] = useState<Set<string>>(new Set(['']));
@@ -19,9 +34,11 @@ export function MoveCopyModal({ mode, sourcePaths, onClose, onConfirm }: MoveCop
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadTree = async () => {
+  const loadTree = async (locId: string) => {
+    setTree(null);
+    setError(null);
     try {
-      const res = await api.getFolderTree();
+      const res = await api.getFolderTree(locId);
       setTree(res.tree);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load folders');
@@ -29,10 +46,16 @@ export function MoveCopyModal({ mode, sourcePaths, onClose, onConfirm }: MoveCop
   };
 
   useEffect(() => {
-    loadTree();
-  }, []);
+    loadTree(destLocationId);
+    setSelectedDest('');
+    setExpanded(new Set(['']));
+  }, [destLocationId]);
+
+  const activeDestLocation = locations.find((l) => l.id === destLocationId);
 
   const isDisabledTarget = (candidatePath: string) => {
+    if (activeDestLocation?.readOnly) return true;
+    if (destLocationId !== sourceLocationId) return false;
     return sourcePaths.some((src) => candidatePath === src || candidatePath.startsWith(src + '/'));
   };
 
@@ -41,10 +64,10 @@ export function MoveCopyModal({ mode, sourcePaths, onClose, onConfirm }: MoveCop
     if (!newFolderName.trim()) return;
     setError(null);
     try {
-      const res = await api.createFolder(selectedDest, newFolderName.trim());
+      const res = await api.createFolder(selectedDest, newFolderName.trim(), destLocationId);
       setNewFolderName('');
       setCreatingSub(false);
-      await loadTree();
+      await loadTree(destLocationId);
       setExpanded((prev) => new Set([...prev, selectedDest, res.entry.path]));
       setSelectedDest(res.entry.path);
     } catch (err) {
@@ -56,7 +79,7 @@ export function MoveCopyModal({ mode, sourcePaths, onClose, onConfirm }: MoveCop
     setSubmitting(true);
     setError(null);
     try {
-      await onConfirm(selectedDest);
+      await onConfirm(destLocationId, selectedDest);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : `Failed to ${mode}`);
@@ -77,7 +100,7 @@ export function MoveCopyModal({ mode, sourcePaths, onClose, onConfirm }: MoveCop
             disabled
               ? 'opacity-40 cursor-not-allowed'
               : isSelected
-                ? 'bg-blue-50 text-blue-700 dark:bg-blue-500/20 dark:text-blue-200 font-medium'
+                ? 'accent-soft accent-text font-medium'
                 : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70 cursor-pointer'
           }`}
           style={{ paddingLeft: `${depth * 18 + 8}px` }}
@@ -104,7 +127,7 @@ export function MoveCopyModal({ mode, sourcePaths, onClose, onConfirm }: MoveCop
           >
             <ChevronRight size={14} className={`transition-transform ${isExpanded ? 'rotate-90' : ''}`} />
           </button>
-          <Folder size={16} className="text-blue-600 dark:text-blue-400 shrink-0 mr-1.5" />
+          <Folder size={16} className="accent-text shrink-0 mr-1.5" />
           <span className="text-sm truncate">{node.name}</span>
         </div>
 
@@ -123,13 +146,13 @@ export function MoveCopyModal({ mode, sourcePaths, onClose, onConfirm }: MoveCop
         className="relative z-10 w-full sm:max-w-lg bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xl flex flex-col max-h-[85vh] overflow-hidden pb-safe"
       >
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-          <div>
+          <div className="min-w-0">
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
               {mode === 'move' ? 'Move' : 'Copy'} {sourcePaths.length}{' '}
               {sourcePaths.length === 1 ? 'item' : 'items'}
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 font-mono mt-0.5 truncate">
-              Destination: /{selectedDest || ''}
+              {activeDestLocation?.label}: /{selectedDest || ''}
             </p>
           </div>
           <button
@@ -142,7 +165,32 @@ export function MoveCopyModal({ mode, sourcePaths, onClose, onConfirm }: MoveCop
           </button>
         </div>
 
-        {/* Folder tree */}
+        {/* Location switcher (supports cross-location move/copy!) */}
+        {locations.length > 1 && (
+          <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto bg-slate-50/70 dark:bg-slate-950/40">
+            {locations.map((loc) => {
+              const active = loc.id === destLocationId;
+              return (
+                <button
+                  key={loc.id}
+                  type="button"
+                  disabled={loc.readOnly}
+                  onClick={() => setDestLocationId(loc.id)}
+                  className={`min-h-[34px] px-3 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors shrink-0 disabled:opacity-45 ${
+                    active
+                      ? 'accent-border accent-soft accent-text'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900'
+                  }`}
+                >
+                  <LocationIconGlyph icon={loc.icon} size={13} />
+                  <span>{loc.label}</span>
+                  {loc.readOnly && <Lock size={11} />}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         <div className="p-3 flex-1 overflow-y-auto min-h-[220px]">
           {tree ? (
             renderNode(tree, 0)
@@ -151,8 +199,7 @@ export function MoveCopyModal({ mode, sourcePaths, onClose, onConfirm }: MoveCop
           )}
         </div>
 
-        {/* Optional inline new subfolder form */}
-        {creatingSub && (
+        {creatingSub && !activeDestLocation?.readOnly && (
           <form
             onSubmit={handleCreateSubfolder}
             className="px-4 py-3 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2 bg-slate-50 dark:bg-slate-900/60"
@@ -187,12 +234,12 @@ export function MoveCopyModal({ mode, sourcePaths, onClose, onConfirm }: MoveCop
           </div>
         )}
 
-        {/* Footer actions */}
         <div className="px-4 py-3.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
           <button
             type="button"
+            disabled={activeDestLocation?.readOnly}
             onClick={() => setCreatingSub((v) => !v)}
-            className="min-h-[42px] px-3 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap"
+            className="min-h-[42px] px-3 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap"
           >
             <FolderPlus size={15} />
             New folder
@@ -210,7 +257,7 @@ export function MoveCopyModal({ mode, sourcePaths, onClose, onConfirm }: MoveCop
               type="button"
               disabled={submitting || isDisabledTarget(selectedDest)}
               onClick={handleConfirm}
-              className="min-h-[42px] px-5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm font-medium whitespace-nowrap transition-colors"
+              className="min-h-[42px] px-5 rounded-lg accent-bg disabled:opacity-50 text-white text-sm font-medium whitespace-nowrap transition-colors"
             >
               {submitting ? 'Working...' : mode === 'move' ? 'Move here' : 'Copy here'}
             </button>

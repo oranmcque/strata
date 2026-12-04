@@ -1,19 +1,27 @@
 import type {
   AutoSyncInterval,
   CloudRemote,
+  ConflictBehavior,
   ConflictPolicy,
   FileEntry,
   FolderTreeNode,
+  InterfaceConfig,
+  LocationConfig,
+  MountHealth,
+  PathValidationResult,
   PrimarySyncMap,
+  SessionTimeoutOption,
+  StrataConfig,
   SyncDiffResponse,
   SyncDirection,
   SyncHistoryEntry,
   SyncProviderType,
   SystemStats,
+  TransfersConfig,
   TrashItem,
 } from '../types';
 
-// Stored strictly in JS memory (never localStorage/sessionStorage)
+// Held strictly in JS memory (never localStorage/sessionStorage)
 let inMemoryToken: string | null = null;
 
 export function setAccessToken(token: string | null): void {
@@ -43,31 +51,97 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
+    let conflict = false;
     try {
       const body = await res.json();
       if (body?.error) message = body.error;
+      if (body?.conflict) conflict = true;
     } catch {
-      // ignore non-json error body
+      // ignore non-json
     }
-    const err = new Error(message) as Error & { status?: number };
+    const err = new Error(message) as Error & { status?: number; conflict?: boolean };
     err.status = res.status;
+    err.conflict = conflict;
     throw err;
   }
 
   return (await res.json()) as T;
 }
 
+export interface SettingsUpdateRequest {
+  locations?: LocationConfig[];
+  interface?: Partial<InterfaceConfig>;
+  transfers?: Partial<TransfersConfig>;
+  security?: {
+    protectedPaths?: string[];
+    passwordEnabled?: boolean;
+    newPassword?: string;
+    clearPassword?: boolean;
+    sessionTimeout?: SessionTimeoutOption;
+  };
+}
+
 export const api = {
-  getAuthStatus(): Promise<{ authRequired: boolean; hostname: string; platform: string; rootLabel: string }> {
+  // Auth
+  getAuthStatus(): Promise<{
+    authRequired: boolean;
+    authMode: 'env-token' | 'password' | 'none';
+    hostname: string;
+    platform: string;
+    theme: 'dark' | 'light';
+    accentColor: string;
+  }> {
     return requestJson('/api/auth/status');
   },
 
-  listFiles(path: string): Promise<{ path: string; entries: FileEntry[]; syncMap: PrimarySyncMap }> {
-    return requestJson(`/api/files?path=${encodeURIComponent(path)}`);
+  login(password: string): Promise<{ token: string | null; expiresAt: number | null }> {
+    return requestJson('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    });
   },
 
-  searchFiles(q: string, category: string = 'all'): Promise<{ entries: FileEntry[] }> {
-    return requestJson(`/api/files/search?q=${encodeURIComponent(q)}&category=${encodeURIComponent(category)}`);
+  logout(): Promise<{ ok: boolean }> {
+    return requestJson('/api/auth/logout', { method: 'POST' });
+  },
+
+  // Settings
+  getSettings(): Promise<{ config: StrataConfig; mounts: MountHealth[] }> {
+    return requestJson('/api/settings');
+  },
+
+  saveSettings(
+    payload: SettingsUpdateRequest
+  ): Promise<{ config: StrataConfig; mounts: MountHealth[]; newToken?: string }> {
+    return requestJson('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  validatePath(path: string, readOnly: boolean = false): Promise<PathValidationResult> {
+    return requestJson('/api/settings/validate-path', {
+      method: 'POST',
+      body: JSON.stringify({ path, readOnly }),
+    });
+  },
+
+  // Filesystem
+  listFiles(
+    path: string,
+    locationId?: string,
+    showHidden?: boolean
+  ): Promise<{ location: LocationConfig; path: string; entries: FileEntry[]; syncMap: PrimarySyncMap }> {
+    const params = new URLSearchParams({ path });
+    if (locationId) params.set('locationId', locationId);
+    if (showHidden !== undefined) params.set('showHidden', String(showHidden));
+    return requestJson(`/api/files?${params.toString()}`);
+  },
+
+  searchFiles(q: string, category: string = 'all', locationId?: string): Promise<{ entries: FileEntry[] }> {
+    const params = new URLSearchParams({ q, category });
+    if (locationId) params.set('locationId', locationId);
+    return requestJson(`/api/files/search?${params.toString()}`);
   },
 
   listStarred(): Promise<{ entries: FileEntry[]; syncMap: PrimarySyncMap }> {
@@ -78,38 +152,78 @@ export const api = {
     return requestJson('/api/files/recent');
   },
 
-  getFolderTree(): Promise<{ tree: FolderTreeNode }> {
-    return requestJson('/api/files/tree');
+  getFolderTree(locationId?: string): Promise<{ tree: FolderTreeNode }> {
+    const q = locationId ? `?locationId=${encodeURIComponent(locationId)}` : '';
+    return requestJson(`/api/files/tree${q}`);
   },
 
-  readFileContent(path: string): Promise<{ entry: FileEntry; content: string; sha256: string }> {
-    return requestJson(`/api/files/content?path=${encodeURIComponent(path)}`);
+  readFileContent(
+    path: string,
+    locationId?: string
+  ): Promise<{ entry: FileEntry; content: string; sha256: string }> {
+    const params = new URLSearchParams({ path });
+    if (locationId) params.set('locationId', locationId);
+    return requestJson(`/api/files/content?${params.toString()}`);
   },
 
-  saveFileContent(path: string, content: string): Promise<{ entry: FileEntry; sha256: string }> {
+  saveFileContent(
+    path: string,
+    content: string,
+    locationId?: string
+  ): Promise<{ entry: FileEntry; sha256: string }> {
     return requestJson('/api/files/content', {
       method: 'PUT',
-      body: JSON.stringify({ path, content }),
+      body: JSON.stringify({ path, content, locationId }),
     });
   },
 
-  getFileDetails(path: string): Promise<{ entry: FileEntry; sha256: string | null }> {
-    return requestJson(`/api/files/details?path=${encodeURIComponent(path)}`);
+  getFileDetails(path: string, locationId?: string): Promise<{ entry: FileEntry; sha256: string | null }> {
+    const params = new URLSearchParams({ path });
+    if (locationId) params.set('locationId', locationId);
+    return requestJson(`/api/files/details?${params.toString()}`);
   },
 
-  getPreviewUrl(path: string): string {
-    return `/api/files/preview?path=${encodeURIComponent(path)}`;
+  getPreviewUrl(path: string, locationId?: string): string {
+    const params = new URLSearchParams({ path });
+    if (locationId) params.set('locationId', locationId);
+    return `/api/files/preview?${params.toString()}`;
   },
 
-  getDownloadUrl(path: string): string {
-    return `/api/files/download?path=${encodeURIComponent(path)}`;
+  getDownloadUrl(path: string, locationId?: string): string {
+    const params = new URLSearchParams({ path });
+    if (locationId) params.set('locationId', locationId);
+    return `/api/files/download?${params.toString()}`;
   },
 
-  async downloadBatch(paths: string[]): Promise<void> {
+  async downloadFileAuthenticated(path: string, fileName: string, locationId?: string): Promise<void> {
+    const url = this.getDownloadUrl(path, locationId);
+    if (!inMemoryToken) {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return;
+    }
+    const res = await fetch(url, { headers: authHeaders() });
+    if (!res.ok) throw new Error('Download failed');
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(objUrl);
+  },
+
+  async downloadBatch(paths: string[], locationId?: string): Promise<void> {
     const res = await fetch('/api/files/download-batch', {
       method: 'POST',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ paths }),
+      body: JSON.stringify({ paths, locationId }),
     });
     if (!res.ok) throw new Error('Failed to create download archive');
     const blob = await res.blob();
@@ -123,111 +237,199 @@ export const api = {
     URL.revokeObjectURL(url);
   },
 
-  createFolder(parentPath: string, name: string): Promise<{ entry: FileEntry }> {
+  createFolder(parentPath: string, name: string, locationId?: string): Promise<{ entry: FileEntry }> {
     return requestJson('/api/files/folder', {
       method: 'POST',
-      body: JSON.stringify({ parentPath, name }),
+      body: JSON.stringify({ parentPath, name, locationId }),
     });
   },
 
-  createFile(parentPath: string, name: string, content: string = ''): Promise<{ entry: FileEntry }> {
+  createFile(
+    parentPath: string,
+    name: string,
+    content: string = '',
+    locationId?: string
+  ): Promise<{ entry: FileEntry }> {
     return requestJson('/api/files/create', {
       method: 'POST',
-      body: JSON.stringify({ parentPath, name, content }),
+      body: JSON.stringify({ parentPath, name, content, locationId }),
     });
   },
 
-  uploadFiles(
+  async uploadFiles(
     targetDir: string,
     files: File[],
-    onProgress?: (pct: number) => void
+    options?: {
+      locationId?: string;
+      chunkSizeMb?: number;
+      conflictBehavior?: ConflictBehavior;
+      onProgress?: (pct: number) => void;
+    }
   ): Promise<{ uploaded: string[] }> {
-    return new Promise((resolve, reject) => {
-      const form = new FormData();
-      form.append('path', targetDir);
-      for (const file of files) {
-        form.append('files', file);
-      }
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/files/upload');
-      if (inMemoryToken) {
-        xhr.setRequestHeader('Authorization', `Bearer ${inMemoryToken}`);
-      }
-      xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable && onProgress) {
-          onProgress(Math.round((ev.loaded / ev.total) * 100));
-        }
-      };
-      xhr.onload = () => {
-        try {
-          const parsed = JSON.parse(xhr.responseText);
-          if (xhr.status >= 200 && xhr.status < 300) {
-            resolve(parsed);
-          } else {
-            reject(new Error(parsed?.error || `Upload failed (${xhr.status})`));
+    const chunkBytes = Math.max(1, options?.chunkSizeMb ?? 10) * 1024 * 1024;
+    const uploaded: string[] = [];
+    const totalBytesAll = files.reduce((acc, f) => acc + Math.max(1, f.size), 0);
+    let completedBytes = 0;
+
+    for (const file of files) {
+      if (file.size > chunkBytes) {
+        // Stable chunked upload path for large files to mounted storage
+        const totalChunks = Math.ceil(file.size / chunkBytes);
+        const uploadId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+
+        for (let idx = 0; idx < totalChunks; idx++) {
+          const slice = file.slice(idx * chunkBytes, Math.min(file.size, (idx + 1) * chunkBytes));
+          const form = new FormData();
+          form.append('uploadId', uploadId);
+          form.append('chunkIndex', String(idx));
+          form.append('chunk', slice, file.name);
+
+          const res = await fetch('/api/files/upload-chunk', {
+            method: 'POST',
+            headers: authHeaders(),
+            body: form,
+          });
+          if (!res.ok) {
+            const body = await res.json().catch(() => ({}));
+            throw new Error(body?.error || `Chunk ${idx + 1} failed`);
           }
-        } catch {
-          reject(new Error(`Upload failed (${xhr.status})`));
+          completedBytes += slice.size;
+          options?.onProgress?.(Math.min(99, Math.round((completedBytes / totalBytesAll) * 100)));
         }
-      };
-      xhr.onerror = () => reject(new Error('Network error during upload'));
-      xhr.send(form);
-    });
+
+        const done = await requestJson<{ uploaded: string[] }>('/api/files/upload-complete', {
+          method: 'POST',
+          body: JSON.stringify({
+            uploadId,
+            totalChunks,
+            fileName: file.name,
+            path: targetDir,
+            locationId: options?.locationId,
+            conflictBehavior: options?.conflictBehavior,
+          }),
+        });
+        uploaded.push(...done.uploaded);
+      } else {
+        // Direct multipart upload for small/medium files
+        const res = await new Promise<{ uploaded: string[] }>((resolve, reject) => {
+          const form = new FormData();
+          form.append('path', targetDir);
+          if (options?.locationId) form.append('locationId', options.locationId);
+          if (options?.conflictBehavior) form.append('conflictBehavior', options.conflictBehavior);
+          form.append('files', file);
+
+          const xhr = new XMLHttpRequest();
+          xhr.open('POST', '/api/files/upload');
+          if (inMemoryToken) xhr.setRequestHeader('Authorization', `Bearer ${inMemoryToken}`);
+          xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable && options?.onProgress) {
+              const pct = Math.min(99, Math.round(((completedBytes + ev.loaded) / totalBytesAll) * 100));
+              options.onProgress(pct);
+            }
+          };
+          xhr.onload = () => {
+            try {
+              const parsed = JSON.parse(xhr.responseText);
+              if (xhr.status >= 200 && xhr.status < 300) {
+                resolve(parsed);
+              } else {
+                const err = new Error(parsed?.error || `Upload failed (${xhr.status})`) as Error & {
+                  status?: number;
+                  conflict?: boolean;
+                };
+                err.status = xhr.status;
+                err.conflict = Boolean(parsed?.conflict);
+                reject(err);
+              }
+            } catch {
+              reject(new Error(`Upload failed (${xhr.status})`));
+            }
+          };
+          xhr.onerror = () => reject(new Error('Network error during upload'));
+          xhr.send(form);
+        });
+        completedBytes += Math.max(1, file.size);
+        uploaded.push(...res.uploaded);
+      }
+    }
+
+    options?.onProgress?.(100);
+    return { uploaded };
   },
 
-  renameEntry(path: string, newName: string): Promise<{ entry: FileEntry }> {
+  renameEntry(path: string, newName: string, locationId?: string): Promise<{ entry: FileEntry }> {
     return requestJson('/api/files/rename', {
       method: 'POST',
-      body: JSON.stringify({ path, newName }),
+      body: JSON.stringify({ path, newName, locationId }),
     });
   },
 
-  moveEntries(paths: string[], destination: string): Promise<{ moved: Array<{ from: string; to: string }> }> {
+  moveEntries(
+    paths: string[],
+    destination: string,
+    options?: { sourceLocationId?: string; destLocationId?: string; conflictBehavior?: ConflictBehavior }
+  ): Promise<{ moved: Array<{ from: string; to: string }> }> {
     return requestJson('/api/files/move', {
       method: 'POST',
-      body: JSON.stringify({ paths, destination }),
+      body: JSON.stringify({ paths, destination, ...options }),
     });
   },
 
-  copyEntries(paths: string[], destination: string): Promise<{ copied: Array<{ from: string; to: string }> }> {
+  copyEntries(
+    paths: string[],
+    destination: string,
+    options?: { sourceLocationId?: string; destLocationId?: string; conflictBehavior?: ConflictBehavior }
+  ): Promise<{ copied: Array<{ from: string; to: string }> }> {
     return requestJson('/api/files/copy', {
       method: 'POST',
-      body: JSON.stringify({ paths, destination }),
+      body: JSON.stringify({ paths, destination, ...options }),
     });
   },
 
-  deleteEntries(paths: string[]): Promise<{ trashed: TrashItem[] }> {
+  deleteEntries(
+    paths: string[],
+    locationId?: string
+  ): Promise<{ trashed: TrashItem[]; deletedDirectly: string[] }> {
     return requestJson('/api/files/delete', {
       method: 'POST',
-      body: JSON.stringify({ paths }),
+      body: JSON.stringify({ paths, locationId }),
     });
   },
 
-  toggleStar(path: string): Promise<{ path: string; starred: boolean }> {
+  toggleStar(path: string, locationId?: string): Promise<{ locationId: string; path: string; starred: boolean }> {
     return requestJson('/api/files/star', {
       method: 'POST',
-      body: JSON.stringify({ path }),
+      body: JSON.stringify({ path, locationId }),
     });
   },
 
-  chmodEntry(path: string, mode: string): Promise<{ entry: FileEntry }> {
+  chmodEntry(path: string, mode: string, locationId?: string): Promise<{ entry: FileEntry }> {
     return requestJson('/api/files/chmod', {
       method: 'POST',
-      body: JSON.stringify({ path, mode }),
+      body: JSON.stringify({ path, mode, locationId }),
     });
   },
 
-  compressEntries(paths: string[], destination: string, name: string): Promise<{ entry: FileEntry }> {
+  compressEntries(
+    paths: string[],
+    destination: string,
+    name: string,
+    locationId?: string
+  ): Promise<{ entry: FileEntry }> {
     return requestJson('/api/files/compress', {
       method: 'POST',
-      body: JSON.stringify({ paths, destination, name }),
+      body: JSON.stringify({ paths, destination, name, locationId }),
     });
   },
 
-  extractArchive(path: string, destination?: string): Promise<{ extractedTo: string; fileCount: number }> {
+  extractArchive(
+    path: string,
+    destination?: string,
+    locationId?: string
+  ): Promise<{ extractedTo: string; fileCount: number }> {
     return requestJson('/api/files/extract', {
       method: 'POST',
-      body: JSON.stringify({ path, destination }),
+      body: JSON.stringify({ path, destination, locationId }),
     });
   },
 

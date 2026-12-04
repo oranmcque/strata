@@ -4,10 +4,28 @@ import fs from 'fs/promises';
 import net from 'net';
 import path from 'path';
 import type { NextFunction, Request, Response } from 'express';
+import { getActiveConfig, type LocationConfig, verifySessionToken } from './config.ts';
+
+/**
+ * Checks whether an absolute path falls on or inside any Protected Paths Blacklist entry.
+ */
+export function isPathProtected(absPath: string, protectedPaths?: string[]): boolean {
+  const blacklist = protectedPaths ?? getActiveConfig().security.protectedPaths;
+  const resolved = path.resolve(absPath);
+  for (const rawBlocked of blacklist) {
+    if (!rawBlocked) continue;
+    const blocked = path.resolve(rawBlocked);
+    if (blocked === path.sep) continue;
+    if (resolved === blocked || resolved.startsWith(blocked + path.sep)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Resolves a user-supplied relative path strictly inside baseDir.
- * Prevents path traversal, null-byte injection, and absolute escapes.
+ * Properly handles baseDir === '/' as well as nested mount roots.
  */
 export function resolveSafePath(baseDir: string, userPath: string = ''): {
   absPath: string;
@@ -24,7 +42,12 @@ export function resolveSafePath(baseDir: string, userPath: string = ''): {
   const cleaned = userPath.replace(/\\/g, '/').replace(/^\/+/, '');
   const resolved = path.resolve(normalizedBase, cleaned);
 
-  if (resolved !== normalizedBase && !resolved.startsWith(normalizedBase + path.sep)) {
+  const isInside =
+    normalizedBase === path.sep
+      ? resolved.startsWith(path.sep)
+      : resolved === normalizedBase || resolved.startsWith(normalizedBase + path.sep);
+
+  if (!isInside) {
     throw new Error('Access denied: path escapes managed root');
   }
 
@@ -33,12 +56,75 @@ export function resolveSafePath(baseDir: string, userPath: string = ''): {
 }
 
 /**
+ * Resolves a path inside a configured Location, enforcing root confinement,
+ * Protected Paths Blacklist, and (optionally) symlink escape checks.
+ */
+export async function resolveLocationPath(
+  location: LocationConfig,
+  userPath: string = '',
+  options: { mustExist?: boolean; requireWritable?: boolean } = {}
+): Promise<{ absPath: string; relPath: string }> {
+  if (options.requireWritable && location.readOnly) {
+    throw new Error(`Location "${location.label}" is locked in Read-Only mode.`);
+  }
+
+  const { absPath, relPath } = resolveSafePath(location.path, userPath);
+
+  if (isPathProtected(absPath)) {
+    throw new Error(`Access blocked: "${absPath}" is protected by the system path blacklist.`);
+  }
+
+  if (!location.followSymlinks) {
+    const checkTarget = options.mustExist ? absPath : path.dirname(absPath);
+    try {
+      const realBase = await fs.realpath(location.path);
+      const realTarget = await fs.realpath(checkTarget);
+      const insideReal =
+        realBase === path.sep
+          ? realTarget.startsWith(path.sep)
+          : realTarget === realBase || realTarget.startsWith(realBase + path.sep);
+      if (!insideReal) {
+        throw new Error(`Access denied: symlink escapes "${location.label}" (Follow Symlinks is disabled).`);
+      }
+      if (isPathProtected(realTarget)) {
+        throw new Error(`Access blocked: symlink resolves into a protected system directory.`);
+      }
+    } catch (err) {
+      if (err instanceof Error && (err.message.startsWith('Access denied') || err.message.startsWith('Access blocked'))) {
+        throw err;
+      }
+      if (options.mustExist) {
+        throw err;
+      }
+    }
+  } else {
+    // Even when followSymlinks is true, still block symlinks pointing into protected OS paths
+    try {
+      const realTarget = await fs.realpath(absPath);
+      if (isPathProtected(realTarget)) {
+        throw new Error(`Access blocked: symlink resolves into a protected system directory.`);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('Access blocked')) {
+        throw err;
+      }
+    }
+  }
+
+  return { absPath, relPath };
+}
+
+/**
  * Verifies an existing path's realpath also stays within baseDir (blocks symlink escape).
  */
 export async function assertRealPathInside(baseDir: string, targetAbsPath: string): Promise<void> {
   const realBase = await fs.realpath(baseDir);
   const realTarget = await fs.realpath(targetAbsPath);
-  if (realTarget !== realBase && !realTarget.startsWith(realBase + path.sep)) {
+  const inside =
+    realBase === path.sep
+      ? realTarget.startsWith(path.sep)
+      : realTarget === realBase || realTarget.startsWith(realBase + path.sep);
+  if (!inside) {
     throw new Error('Access denied: symlink escapes managed root');
   }
 }
@@ -147,11 +233,16 @@ export async function assertSafeRemoteUrl(rawUrl: string): Promise<URL> {
 }
 
 /**
- * Optional bearer token middleware activated whenever STRATA_ACCESS_TOKEN is set in env.
+ * Unified auth middleware:
+ * 1) If STRATA_ACCESS_TOKEN is set in process.env, requires that bearer token.
+ * 2) Otherwise, if passwordEnabled is active in strata.config.json, requires a valid signed session bearer token.
  */
 export function requireAccessToken(req: Request, res: Response, next: NextFunction): void {
-  const configuredToken = process.env.STRATA_ACCESS_TOKEN?.trim();
-  if (!configuredToken) {
+  const configuredEnvToken = process.env.STRATA_ACCESS_TOKEN?.trim();
+  const cfg = getActiveConfig();
+  const passwordLockActive = cfg.security.passwordEnabled && Boolean(cfg.security.passwordHash);
+
+  if (!configuredEnvToken && !passwordLockActive) {
     next();
     return;
   }
@@ -160,14 +251,27 @@ export function requireAccessToken(req: Request, res: Response, next: NextFuncti
   const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
   if (!provided) {
-    res.status(401).json({ error: 'Authentication required', authRequired: true });
+    res.status(401).json({
+      error: 'Authentication required',
+      authRequired: true,
+      authMode: configuredEnvToken ? 'env-token' : 'password',
+    });
     return;
   }
 
-  const expectedBuf = Buffer.from(configuredToken, 'utf8');
-  const providedBuf = Buffer.from(provided, 'utf8');
-  if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
-    res.status(403).json({ error: 'Invalid access token', authRequired: true });
+  if (configuredEnvToken) {
+    const expectedBuf = Buffer.from(configuredEnvToken, 'utf8');
+    const providedBuf = Buffer.from(provided, 'utf8');
+    if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+      res.status(403).json({ error: 'Invalid access token', authRequired: true, authMode: 'env-token' });
+      return;
+    }
+    next();
+    return;
+  }
+
+  if (!verifySessionToken(provided)) {
+    res.status(401).json({ error: 'Session expired or invalid', authRequired: true, authMode: 'password' });
     return;
   }
 
@@ -182,11 +286,10 @@ const SAFE_RASTER_MIMES: Record<string, string> = {
   '.gif': 'image/gif',
 };
 
-const TEXT_EXTENSIONS = new Set([
-  '.txt', '.md', '.markdown', '.json', '.yaml', '.yml', '.toml', '.ini', '.conf', '.cfg',
-  '.env', '.sh', '.bash', '.zsh', '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs',
-  '.css', '.scss', '.html', '.htm', '.xml', '.svg', '.sql', '.py', '.go', '.rs',
-  '.rb', '.php', '.java', '.c', '.h', '.cpp', '.dockerfile', '.log', '.csv', '.gitignore',
+const BASE_CODE_EXTENSIONS = new Set([
+  '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.css', '.scss', '.html', '.htm',
+  '.xml', '.svg', '.sql', '.py', '.go', '.rs', '.rb', '.php', '.java', '.c', '.h',
+  '.cpp', '.toml', '.cfg', '.bash', '.zsh', '.dockerfile', '.csv', '.gitignore',
 ]);
 
 export function getSafeRasterMime(filename: string): string | null {
@@ -194,13 +297,19 @@ export function getSafeRasterMime(filename: string): string | null {
   return SAFE_RASTER_MIMES[ext] ?? null;
 }
 
-export function isTextEditable(filename: string): boolean {
+export function isTextEditable(filename: string, configuredExtensions?: string[]): boolean {
   const base = path.basename(filename).toLowerCase();
-  if (['dockerfile', 'makefile', 'caddyfile', 'readme', 'license', '.env', '.gitignore'].includes(base)) {
+  const customExts = configuredExtensions ?? getActiveConfig().transfers.inlineEditorExtensions;
+  const ext = path.extname(base);
+
+  // Match exact filenames like ".env", "Dockerfile", "Caddyfile"
+  if (customExts.includes(base) || (ext && customExts.includes(ext))) {
     return true;
   }
-  const ext = path.extname(base);
-  return TEXT_EXTENSIONS.has(ext);
+  if (['dockerfile', 'makefile', 'caddyfile', 'readme', 'license', '.gitignore'].includes(base)) {
+    return true;
+  }
+  return BASE_CODE_EXTENSIONS.has(ext);
 }
 
 export function getFileCategory(filename: string, isDir: boolean): 'folder' | 'code' | 'document' | 'media' | 'archive' | 'other' {

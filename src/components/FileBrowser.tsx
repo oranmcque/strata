@@ -12,7 +12,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import { formatBytes, formatRelativeTime } from '../lib/format';
+import { formatBytes, formatConfiguredTimestamp } from '../lib/format';
 import type { FileEntry, PrimarySyncMap, SortField, SortOrder, ViewMode } from '../types';
 import { FileGlyph, SyncStateLabel } from './FileGlyph';
 
@@ -25,6 +25,10 @@ interface FileBrowserProps {
   selectedPaths: Set<string>;
   cutPaths: Set<string>;
   syncMap: PrimarySyncMap | null;
+  readOnly?: boolean;
+  humanReadableSizes?: boolean;
+  timeFormat?: '12h' | '24h';
+  timestampStyle?: 'relative' | 'absolute';
   showParentPath?: boolean;
   isSearchMode?: boolean;
   onSort: (field: SortField) => void;
@@ -49,6 +53,10 @@ export function FileBrowser({
   selectedPaths,
   cutPaths,
   syncMap,
+  readOnly = false,
+  humanReadableSizes = true,
+  timeFormat = '24h',
+  timestampStyle = 'relative',
   showParentPath = false,
   isSearchMode = false,
   onSort,
@@ -57,7 +65,6 @@ export function FileBrowser({
   onOpenEntry,
   onQuickMove,
   onQuickDelete,
-  onToggleStar,
   onOpenActionSheet,
   onDropMove,
   onCreateFolderClick,
@@ -66,15 +73,20 @@ export function FileBrowser({
   const [dropHoverFolder, setDropHoverFolder] = useState<string | null>(null);
 
   const allSelected = entries.length > 0 && entries.every((e) => selectedPaths.has(e.path));
+  const isCompact = viewMode === 'compact';
 
   const handleDragStart = (e: React.DragEvent, entry: FileEntry) => {
+    if (readOnly) {
+      e.preventDefault();
+      return;
+    }
     const dragPaths = selectedPaths.has(entry.path) ? Array.from(selectedPaths) : [entry.path];
     e.dataTransfer.setData('application/x-strata-paths', JSON.stringify(dragPaths));
     e.dataTransfer.effectAllowed = 'move';
   };
 
   const handleFolderDragOver = (e: React.DragEvent, folderPath: string) => {
-    if (!e.dataTransfer.types.includes('application/x-strata-paths')) return;
+    if (readOnly || !e.dataTransfer.types.includes('application/x-strata-paths')) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
     setDropHoverFolder(folderPath);
@@ -83,6 +95,7 @@ export function FileBrowser({
   const handleFolderDrop = (e: React.DragEvent, folderPath: string) => {
     e.preventDefault();
     setDropHoverFolder(null);
+    if (readOnly) return;
     const raw = e.dataTransfer.getData('application/x-strata-paths');
     if (!raw) return;
     try {
@@ -102,7 +115,7 @@ export function FileBrowser({
         {Array.from({ length: 6 }).map((_, i) => (
           <div
             key={i}
-            className="h-12 px-4 flex items-center gap-4 border-b last:border-b-0 border-slate-100 dark:border-slate-800/80 animate-pulse"
+            className="h-11 px-4 flex items-center gap-4 border-b last:border-b-0 border-slate-100 dark:border-slate-800/80 animate-pulse"
           >
             <div className="w-4 h-4 rounded bg-slate-200 dark:bg-slate-800" />
             <div className="w-5 h-5 rounded bg-slate-200 dark:bg-slate-800" />
@@ -123,14 +136,16 @@ export function FileBrowser({
         <p className="text-sm text-slate-500 dark:text-slate-400 mt-1 max-w-sm mx-auto">
           {isSearchMode
             ? 'Try a shorter filename query or clear your category filter.'
-            : 'Drop files anywhere onto this window, upload from your device, or create a new folder.'}
+            : readOnly
+              ? 'This location is locked in Read-Only mode.'
+              : 'Drop files anywhere onto this window, upload from your device, or create a new folder.'}
         </p>
-        {!isSearchMode && (
+        {!isSearchMode && !readOnly && (
           <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
             <button
               type="button"
               onClick={onUploadClick}
-              className="min-h-[42px] px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap"
+              className="min-h-[42px] px-4 py-2 rounded-lg accent-bg text-white text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap"
             >
               <Upload size={16} />
               Upload files
@@ -155,27 +170,26 @@ export function FileBrowser({
         {entries.map((entry) => {
           const isSelected = selectedPaths.has(entry.path);
           const isCut = cutPaths.has(entry.path);
-          const isDropTarget = entry.isDirectory && dropHoverFolder === entry.path;
+          const isDropTarget = !readOnly && entry.isDirectory && dropHoverFolder === entry.path;
           const syncAction = entry.isDirectory ? undefined : syncMap?.statuses[entry.path];
 
           return (
             <div
-              key={entry.path}
-              draggable
+              key={`${entry.locationId}:${entry.path}`}
+              draggable={!readOnly}
               onDragStart={(e) => handleDragStart(e, entry)}
               onDragOver={entry.isDirectory ? (e) => handleFolderDragOver(e, entry.path) : undefined}
               onDragLeave={entry.isDirectory ? () => setDropHoverFolder(null) : undefined}
               onDrop={entry.isDirectory ? (e) => handleFolderDrop(e, entry.path) : undefined}
               className={`group relative flex flex-col rounded-xl border transition-all cursor-pointer overflow-hidden ${
                 isDropTarget
-                  ? 'border-blue-500 bg-blue-50/70 dark:bg-blue-500/15 ring-2 ring-blue-500/40'
+                  ? 'accent-border accent-soft ring-2'
                   : isSelected
-                    ? 'border-blue-500 bg-blue-50/50 dark:bg-blue-500/10'
+                    ? 'accent-border accent-soft'
                     : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300 dark:hover:border-slate-700'
               } ${isCut ? 'opacity-50' : ''}`}
               onClick={() => onOpenEntry(entry)}
             >
-              {/* Top selection & menu overlay */}
               <div className="flex items-center justify-between px-2.5 pt-2">
                 <button
                   type="button"
@@ -186,7 +200,7 @@ export function FileBrowser({
                   }}
                   className={`w-7 h-7 rounded-md flex items-center justify-center transition-colors ${
                     isSelected
-                      ? 'bg-blue-600 text-white'
+                      ? 'accent-bg text-white'
                       : 'text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 opacity-100 sm:opacity-0 sm:group-hover:opacity-100'
                   }`}
                 >
@@ -205,11 +219,10 @@ export function FileBrowser({
                 </button>
               </div>
 
-              {/* Preview / Glyph stage */}
               <div className="h-24 px-4 flex items-center justify-center">
                 {entry.isPreviewImage ? (
                   <img
-                    src={api.getPreviewUrl(entry.path)}
+                    src={api.getPreviewUrl(entry.path, entry.locationId)}
                     alt={entry.name}
                     referrerPolicy="no-referrer"
                     loading="lazy"
@@ -220,14 +233,13 @@ export function FileBrowser({
                 )}
               </div>
 
-              {/* Meta footer */}
               <div className="px-3 pb-3 pt-1 border-t border-slate-100 dark:border-slate-800/80">
                 <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate" title={entry.name}>
                   {entry.name}
                 </div>
                 <div className="mt-0.5 flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                   <span className="truncate font-mono">
-                    {entry.isDirectory ? `${entry.itemCount ?? 0} items` : formatBytes(entry.size)}
+                    {entry.isDirectory ? `${entry.itemCount ?? 0} items` : formatBytes(entry.size, humanReadableSizes)}
                   </span>
                   {syncAction && <SyncStateLabel action={syncAction} />}
                 </div>
@@ -246,26 +258,26 @@ export function FileBrowser({
 
   return (
     <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-      {/* Desktop High-Density Table */}
+      {/* Desktop Table (Standard List or Compact Table) */}
       <div className="hidden md:block overflow-x-auto">
         <table className="w-full text-left border-collapse">
           <thead>
             <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 text-xs font-medium text-slate-500 dark:text-slate-400">
-              <th className="w-11 pl-4 pr-2 py-2.5">
+              <th className={`w-11 pl-4 pr-2 ${isCompact ? 'py-2' : 'py-2.5'}`}>
                 <button
                   type="button"
                   onClick={onSelectAll}
                   aria-label={allSelected ? 'Deselect all items' : 'Select all items'}
                   className={`w-4 h-4 rounded border flex items-center justify-center transition-colors ${
                     allSelected
-                      ? 'bg-blue-600 border-blue-600 text-white'
+                      ? 'accent-bg accent-border text-white'
                       : 'border-slate-300 dark:border-slate-600 hover:border-slate-400'
                   }`}
                 >
                   {allSelected && <Check size={12} strokeWidth={2.75} />}
                 </button>
               </th>
-              <th className="py-2.5 pr-4">
+              <th className={`pr-4 ${isCompact ? 'py-2' : 'py-2.5'}`}>
                 <button
                   type="button"
                   onClick={() => onSort('name')}
@@ -274,8 +286,8 @@ export function FileBrowser({
                   Name <SortIndicator field="name" />
                 </button>
               </th>
-              <th className="py-2.5 px-3 w-32">Cloud Sync</th>
-              <th className="py-2.5 px-3 w-24 text-right">
+              <th className={`px-3 w-32 ${isCompact ? 'py-2' : 'py-2.5'}`}>Cloud Sync</th>
+              <th className={`px-3 w-28 text-right ${isCompact ? 'py-2' : 'py-2.5'}`}>
                 <button
                   type="button"
                   onClick={() => onSort('size')}
@@ -284,7 +296,7 @@ export function FileBrowser({
                   Size <SortIndicator field="size" />
                 </button>
               </th>
-              <th className="py-2.5 px-3 w-32 text-right">
+              <th className={`px-3 w-40 text-right ${isCompact ? 'py-2' : 'py-2.5'}`}>
                 <button
                   type="button"
                   onClick={() => onSort('mtimeMs')}
@@ -293,36 +305,36 @@ export function FileBrowser({
                   Modified <SortIndicator field="mtimeMs" />
                 </button>
               </th>
-              <th className="py-2.5 px-3 w-24 hidden xl:table-cell text-right">Mode</th>
-              <th className="py-2.5 pl-2 pr-4 w-36 text-right">Actions</th>
+              <th className={`px-3 w-24 hidden xl:table-cell text-right ${isCompact ? 'py-2' : 'py-2.5'}`}>Mode</th>
+              <th className={`pl-2 pr-4 w-36 text-right ${isCompact ? 'py-2' : 'py-2.5'}`}>Actions</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-sm">
+          <tbody className={`divide-y divide-slate-100 dark:divide-slate-800/80 ${isCompact ? 'text-xs' : 'text-sm'}`}>
             {entries.map((entry) => {
               const isSelected = selectedPaths.has(entry.path);
               const isCut = cutPaths.has(entry.path);
-              const isDropTarget = entry.isDirectory && dropHoverFolder === entry.path;
+              const isDropTarget = !readOnly && entry.isDirectory && dropHoverFolder === entry.path;
               const syncAction = entry.isDirectory ? undefined : syncMap?.statuses[entry.path];
 
               return (
                 <tr
-                  key={entry.path}
-                  draggable
+                  key={`${entry.locationId}:${entry.path}`}
+                  draggable={!readOnly}
                   onDragStart={(e) => handleDragStart(e, entry)}
                   onDragOver={entry.isDirectory ? (e) => handleFolderDragOver(e, entry.path) : undefined}
                   onDragLeave={entry.isDirectory ? () => setDropHoverFolder(null) : undefined}
                   onDrop={entry.isDirectory ? (e) => handleFolderDrop(e, entry.path) : undefined}
                   onClick={() => onOpenEntry(entry)}
-                  className={`group h-11 cursor-pointer transition-colors ${
+                  className={`group ${isCompact ? 'h-9' : 'h-11'} cursor-pointer transition-colors ${
                     isDropTarget
-                      ? 'bg-blue-100/80 dark:bg-blue-500/20 outline outline-1 outline-blue-500'
+                      ? 'accent-soft outline outline-1 accent-border'
                       : isSelected
-                        ? 'bg-blue-50/70 dark:bg-blue-500/10'
+                        ? 'accent-soft'
                         : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
                   } ${isCut ? 'opacity-50' : ''}`}
                 >
                   <td
-                    className="pl-4 pr-2 py-2"
+                    className={`pl-4 pr-2 ${isCompact ? 'py-1' : 'py-2'}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       onToggleSelect(entry.path, e.shiftKey);
@@ -333,7 +345,7 @@ export function FileBrowser({
                       aria-label={`Select ${entry.name}`}
                       className={`w-4 h-4 rounded border flex items-center justify-center transition-colors ${
                         isSelected
-                          ? 'bg-blue-600 border-blue-600 text-white'
+                          ? 'accent-bg accent-border text-white'
                           : 'border-slate-300 dark:border-slate-600 group-hover:border-slate-400'
                       }`}
                     >
@@ -341,24 +353,33 @@ export function FileBrowser({
                     </button>
                   </td>
 
-                  <td className="py-2 pr-4 max-w-[360px]">
+                  <td className={`pr-4 max-w-[360px] ${isCompact ? 'py-1' : 'py-2'}`}>
                     <div className="flex items-center gap-2.5 min-w-0">
-                      <FileGlyph category={entry.category} size={18} />
+                      <FileGlyph category={entry.category} size={isCompact ? 15 : 18} />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                          <span
+                            className={`font-medium truncate ${
+                              entry.isHidden
+                                ? 'text-slate-500 dark:text-slate-400'
+                                : 'text-slate-900 dark:text-slate-100'
+                            }`}
+                          >
                             {entry.name}
                           </span>
+                          {entry.isSymlink && (
+                            <span className="font-mono text-[10px] text-slate-400 shrink-0">symlink</span>
+                          )}
                           {entry.starred && (
                             <Star
-                              size={13}
+                              size={12}
                               className="text-amber-500 fill-amber-500 shrink-0"
                               aria-label="Starred"
                             />
                           )}
                         </div>
                         {showParentPath && entry.parentPath && (
-                          <div className="text-xs text-slate-400 dark:text-slate-500 font-mono truncate">
+                          <div className="text-[11px] text-slate-400 dark:text-slate-500 font-mono truncate">
                             /{entry.parentPath}
                           </div>
                         )}
@@ -366,7 +387,7 @@ export function FileBrowser({
                     </div>
                   </td>
 
-                  <td className="py-2 px-3">
+                  <td className={`px-3 ${isCompact ? 'py-1' : 'py-2'}`}>
                     {entry.isDirectory ? (
                       <span className="text-xs text-slate-400 dark:text-slate-500 tabular-nums">
                         {entry.itemCount ?? 0} {entry.itemCount === 1 ? 'item' : 'items'}
@@ -376,50 +397,54 @@ export function FileBrowser({
                     )}
                   </td>
 
-                  <td className="py-2 px-3 text-right font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                    {entry.isDirectory ? '—' : formatBytes(entry.size)}
+                  <td className={`px-3 text-right font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap ${isCompact ? 'py-1' : 'py-2'}`}>
+                    {entry.isDirectory ? '—' : formatBytes(entry.size, humanReadableSizes)}
                   </td>
 
-                  <td className="py-2 px-3 text-right font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                    {formatRelativeTime(entry.mtimeMs)}
+                  <td className={`px-3 text-right font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap ${isCompact ? 'py-1' : 'py-2'}`}>
+                    {formatConfiguredTimestamp(entry.mtimeMs, { timeFormat, timestampStyle })}
                   </td>
 
-                  <td className="py-2 px-3 text-right font-mono text-xs tabular-nums text-slate-400 dark:text-slate-500 hidden xl:table-cell whitespace-nowrap">
+                  <td className={`px-3 text-right font-mono text-xs tabular-nums text-slate-400 dark:text-slate-500 hidden xl:table-cell whitespace-nowrap ${isCompact ? 'py-1' : 'py-2'}`}>
                     {entry.modeSymbolic}
                   </td>
 
                   <td
-                    className="py-1.5 pl-2 pr-3 text-right"
+                    className={`pl-2 pr-3 text-right ${isCompact ? 'py-0.5' : 'py-1.5'}`}
                     onClick={(e) => e.stopPropagation()}
                   >
                     <div className="inline-flex items-center justify-end gap-0.5 opacity-80 group-hover:opacity-100 transition-opacity">
+                      {!readOnly && (
+                        <button
+                          type="button"
+                          title="Move to folder"
+                          aria-label={`Move ${entry.name}`}
+                          onClick={() => onQuickMove(entry)}
+                          className="w-8 h-8 rounded-md flex items-center justify-center text-slate-500 hover:text-blue-600 hover:bg-blue-50 dark:text-slate-400 dark:hover:text-blue-400 dark:hover:bg-blue-500/10 transition-colors"
+                        >
+                          <FolderInput size={15} />
+                        </button>
+                      )}
                       <button
                         type="button"
-                        title="Move to folder"
-                        aria-label={`Move ${entry.name}`}
-                        onClick={() => onQuickMove(entry)}
-                        className="w-8 h-8 rounded-md flex items-center justify-center text-slate-500 hover:text-blue-600 hover:bg-blue-50 dark:text-slate-400 dark:hover:text-blue-400 dark:hover:bg-blue-500/10 transition-colors"
-                      >
-                        <FolderInput size={15} />
-                      </button>
-                      <a
-                        href={api.getDownloadUrl(entry.path)}
-                        download
                         title="Download"
                         aria-label={`Download ${entry.name}`}
+                        onClick={() => api.downloadFileAuthenticated(entry.path, entry.name, entry.locationId)}
                         className="w-8 h-8 rounded-md flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-100 dark:hover:bg-slate-800 transition-colors"
                       >
                         <Download size={15} />
-                      </a>
-                      <button
-                        type="button"
-                        title="Move to Trash"
-                        aria-label={`Delete ${entry.name}`}
-                        onClick={() => onQuickDelete(entry)}
-                        className="w-8 h-8 rounded-md flex items-center justify-center text-slate-500 hover:text-red-600 hover:bg-red-50 dark:text-slate-400 dark:hover:text-red-400 dark:hover:bg-red-500/10 transition-colors"
-                      >
-                        <Trash2 size={15} />
                       </button>
+                      {!readOnly && (
+                        <button
+                          type="button"
+                          title="Delete"
+                          aria-label={`Delete ${entry.name}`}
+                          onClick={() => onQuickDelete(entry)}
+                          className="w-8 h-8 rounded-md flex items-center justify-center text-slate-500 hover:text-red-600 hover:bg-red-50 dark:text-slate-400 dark:hover:text-red-400 dark:hover:bg-red-500/10 transition-colors"
+                        >
+                          <Trash2 size={15} />
+                        </button>
+                      )}
                       <button
                         type="button"
                         title="More actions"
@@ -438,7 +463,7 @@ export function FileBrowser({
         </table>
       </div>
 
-      {/* Mobile Touch-First List Rows (>= 60px row height, >= 44px touch targets) */}
+      {/* Mobile Touch-First List Rows */}
       <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800/80">
         {entries.map((entry) => {
           const isSelected = selectedPaths.has(entry.path);
@@ -447,12 +472,11 @@ export function FileBrowser({
 
           return (
             <div
-              key={entry.path}
+              key={`${entry.locationId}:${entry.path}`}
               className={`min-h-[62px] px-2 flex items-center gap-1 transition-colors ${
-                isSelected ? 'bg-blue-50/70 dark:bg-blue-500/10' : 'active:bg-slate-50 dark:active:bg-slate-800/50'
+                isSelected ? 'accent-soft' : 'active:bg-slate-50 dark:active:bg-slate-800/50'
               } ${isCut ? 'opacity-50' : ''}`}
             >
-              {/* 44x44 Select Touch Hitbox */}
               <button
                 type="button"
                 aria-label={`Select ${entry.name}`}
@@ -462,7 +486,7 @@ export function FileBrowser({
                 <span
                   className={`w-5 h-5 rounded-md border flex items-center justify-center transition-colors ${
                     isSelected
-                      ? 'bg-blue-600 border-blue-600 text-white'
+                      ? 'accent-bg accent-border text-white'
                       : 'border-slate-300 dark:border-slate-600'
                   }`}
                 >
@@ -470,7 +494,6 @@ export function FileBrowser({
                 </span>
               </button>
 
-              {/* Main tappable row content */}
               <button
                 type="button"
                 onClick={() => onOpenEntry(entry)}
@@ -487,9 +510,11 @@ export function FileBrowser({
                     {entry.starred && <Star size={12} className="text-amber-500 fill-amber-500 shrink-0" />}
                   </div>
                   <div className="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate">
-                    <span>{entry.isDirectory ? `${entry.itemCount ?? 0} items` : formatBytes(entry.size)}</span>
+                    <span>
+                      {entry.isDirectory ? `${entry.itemCount ?? 0} items` : formatBytes(entry.size, humanReadableSizes)}
+                    </span>
                     <span aria-hidden="true">·</span>
-                    <span>{formatRelativeTime(entry.mtimeMs)}</span>
+                    <span>{formatConfiguredTimestamp(entry.mtimeMs, { timeFormat, timestampStyle })}</span>
                     {syncAction && syncAction !== 'synced' && (
                       <>
                         <span aria-hidden="true">·</span>
@@ -500,7 +525,6 @@ export function FileBrowser({
                 </div>
               </button>
 
-              {/* Quick Star / Action Sheet 44x44 target */}
               <button
                 type="button"
                 aria-label={`Actions for ${entry.name}`}

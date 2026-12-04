@@ -7,6 +7,7 @@ import { FileGlyph } from './FileGlyph';
 interface TrashViewProps {
   items: TrashItem[];
   loading: boolean;
+  humanReadableSizes?: boolean;
   onRestore: (ids: string[]) => Promise<void>;
   onDeletePermanent: (ids: string[]) => Promise<void>;
   onEmptyTrash: () => Promise<void>;
@@ -15,6 +16,7 @@ interface TrashViewProps {
 export function TrashView({
   items,
   loading,
+  humanReadableSizes = true,
   onRestore,
   onDeletePermanent,
   onEmptyTrash,
@@ -30,7 +32,7 @@ export function TrashView({
         <div>
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">Trash</h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-            {items.length} {items.length === 1 ? 'item' : 'items'} · {formatBytes(totalBytes)} recoverable
+            {items.length} {items.length === 1 ? 'item' : 'items'} · {formatBytes(totalBytes, humanReadableSizes)} recoverable
           </p>
         </div>
 
@@ -79,7 +81,7 @@ export function TrashView({
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl py-16 px-6 text-center">
           <p className="text-base font-semibold text-slate-900 dark:text-slate-100">Trash is empty</p>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Deleted files land here first so you can restore them anytime before permanently freeing disk space.
+            Deleted files from locations with Trash enabled land here so you can restore them anytime.
           </p>
         </div>
       ) : (
@@ -96,7 +98,8 @@ export function TrashView({
                     {item.name}
                   </div>
                   <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate">
-                    /{item.originalPath} · {formatBytes(item.size)} · Deleted {formatRelativeTime(item.deletedAt)}
+                    {item.locationLabel ? `${item.locationLabel}: ` : ''}/{item.originalPath} ·{' '}
+                    {formatBytes(item.size, humanReadableSizes)} · Deleted {formatRelativeTime(item.deletedAt)}
                   </div>
                 </div>
               </div>

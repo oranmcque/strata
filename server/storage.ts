@@ -3,28 +3,39 @@ import fs from 'fs/promises';
 import path from 'path';
 import { unzipSync, zipSync } from 'fflate';
 import {
-  assertRealPathInside,
+  type ConflictBehavior,
+  DATA_ROOT,
+  DEFAULT_FILES_ROOT,
+  getActiveConfig,
+  getLocationById,
+  type LocationConfig,
+} from './config.ts';
+import {
   formatOctalMode,
   getFileCategory,
   getSafeRasterMime,
+  isPathProtected,
   isTextEditable,
+  resolveLocationPath,
   resolveSafePath,
   validateEntryName,
 } from './security.ts';
 
-export const DATA_ROOT = path.resolve(process.cwd(), 'vps-data');
-export const VPS_FILES_ROOT = process.env.VPS_ROOT_DIR?.trim()
-  ? path.resolve(process.env.VPS_ROOT_DIR.trim())
-  : path.join(DATA_ROOT, 'files');
+export { DATA_ROOT };
+export const VPS_FILES_ROOT = DEFAULT_FILES_ROOT;
 export const TRASH_DIR = path.join(DATA_ROOT, '.trash');
+export const CHUNKS_DIR = path.join(DATA_ROOT, '.chunks');
 export const TRASH_INDEX_FILE = path.join(DATA_ROOT, 'trash-index.json');
 export const META_STATE_FILE = path.join(DATA_ROOT, 'workspace-state.json');
 
 export interface FileEntry {
+  locationId: string;
   name: string;
   path: string;
   parentPath: string;
   isDirectory: boolean;
+  isSymlink: boolean;
+  isHidden: boolean;
   size: number;
   mtimeMs: number;
   ctimeMs: number;
@@ -40,6 +51,8 @@ export interface FileEntry {
 
 export interface TrashItem {
   id: string;
+  locationId: string;
+  locationLabel: string;
   name: string;
   originalPath: string;
   isDirectory: boolean;
@@ -49,11 +62,12 @@ export interface TrashItem {
 }
 
 export interface WorkspaceState {
-  starred: string[];
-  recent: Array<{ path: string; openedAt: number }>;
+  starred: Array<{ locationId: string; path: string } | string>;
+  recent: Array<{ locationId?: string; path: string; openedAt: number }>;
 }
 
 export interface FolderTreeNode {
+  locationId: string;
   name: string;
   path: string;
   children: FolderTreeNode[];
@@ -78,6 +92,22 @@ async function writeJsonFile(filePath: string, data: unknown): Promise<void> {
   await fs.writeFile(filePath, JSON.stringify(data, null, 2), 'utf8');
 }
 
+function starKey(locationId: string, relPath: string): string {
+  return `${locationId}::${relPath}`;
+}
+
+function normalizeStarredSet(state: WorkspaceState, defaultLocId: string): Set<string> {
+  const set = new Set<string>();
+  for (const item of state.starred) {
+    if (typeof item === 'string') {
+      set.add(starKey(defaultLocId, item));
+    } else if (item && typeof item.path === 'string') {
+      set.add(starKey(item.locationId || defaultLocId, item.path));
+    }
+  }
+  return set;
+}
+
 export async function getWorkspaceState(): Promise<WorkspaceState> {
   return readJsonFile<WorkspaceState>(META_STATE_FILE, { starred: [], recent: [] });
 }
@@ -87,41 +117,80 @@ export async function saveWorkspaceState(state: WorkspaceState): Promise<void> {
 }
 
 export async function getTrashIndex(): Promise<TrashItem[]> {
-  return readJsonFile<TrashItem[]>(TRASH_INDEX_FILE, []);
+  const raw = await readJsonFile<TrashItem[]>(TRASH_INDEX_FILE, []);
+  const cfg = getActiveConfig();
+  const purgeDays = cfg.transfers.trashAutoPurgeDays;
+
+  if (purgeDays > 0 && raw.length > 0) {
+    const cutoff = Date.now() - purgeDays * 24 * 60 * 60 * 1000;
+    const expired = raw.filter((item) => item.deletedAt < cutoff);
+    if (expired.length > 0) {
+      for (const item of expired) {
+        await fs.rm(path.join(TRASH_DIR, item.storedName), { recursive: true, force: true }).catch(() => {});
+      }
+      const remaining = raw.filter((item) => item.deletedAt >= cutoff);
+      await saveTrashIndex(remaining);
+      return remaining;
+    }
+  }
+
+  return raw;
 }
 
 async function saveTrashIndex(items: TrashItem[]): Promise<void> {
   await writeJsonFile(TRASH_INDEX_FILE, items);
 }
 
-export async function recordRecentPath(relPath: string): Promise<void> {
+/**
+ * Safe move across devices/mounts: falls back to copy+remove if fs.rename throws EXDEV.
+ */
+async function safeMoveFs(srcAbs: string, destAbs: string): Promise<void> {
+  try {
+    await fs.rename(srcAbs, destAbs);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EXDEV') {
+      await fs.cp(srcAbs, destAbs, { recursive: true, force: true });
+      await fs.rm(srcAbs, { recursive: true, force: true });
+    } else {
+      throw err;
+    }
+  }
+}
+
+export async function recordRecentPath(locationId: string, relPath: string): Promise<void> {
   const state = await getWorkspaceState();
-  const filtered = state.recent.filter((r) => r.path !== relPath);
-  filtered.unshift({ path: relPath, openedAt: Date.now() });
+  const defaultLocId = getActiveConfig().locations[0]?.id || 'vps-workspace';
+  const filtered = state.recent.filter(
+    (r) => !((r.locationId || defaultLocId) === locationId && r.path === relPath)
+  );
+  filtered.unshift({ locationId, path: relPath, openedAt: Date.now() });
   state.recent = filtered.slice(0, 24);
   await saveWorkspaceState(state);
 }
 
-export async function toggleStarredPath(relPath: string): Promise<boolean> {
+export async function toggleStarredPath(locationId: string, relPath: string): Promise<boolean> {
   const state = await getWorkspaceState();
-  const exists = state.starred.includes(relPath);
+  const defaultLocId = getActiveConfig().locations[0]?.id || 'vps-workspace';
+  const normalized: Array<{ locationId: string; path: string }> = state.starred.map((s) =>
+    typeof s === 'string' ? { locationId: defaultLocId, path: s } : { locationId: s.locationId || defaultLocId, path: s.path }
+  );
+
+  const exists = normalized.some((s) => s.locationId === locationId && s.path === relPath);
   if (exists) {
-    state.starred = state.starred.filter((p) => p !== relPath);
+    state.starred = normalized.filter((s) => !(s.locationId === locationId && s.path === relPath));
   } else {
-    state.starred.push(relPath);
+    state.starred = [...normalized, { locationId, path: relPath }];
   }
   await saveWorkspaceState(state);
   return !exists;
 }
 
-/**
- * Creates starter VPS workspace directories & files if VPS_FILES_ROOT is empty.
- */
 export async function ensureWorkspaceInitialized(): Promise<void> {
-  await fs.mkdir(VPS_FILES_ROOT, { recursive: true });
+  await fs.mkdir(DEFAULT_FILES_ROOT, { recursive: true });
   await fs.mkdir(TRASH_DIR, { recursive: true });
+  await fs.mkdir(CHUNKS_DIR, { recursive: true });
 
-  const existing = await fs.readdir(VPS_FILES_ROOT);
+  const existing = await fs.readdir(DEFAULT_FILES_ROOT);
   if (existing.length > 0) return;
 
   const starterFiles: Record<string, string> = {
@@ -180,16 +249,12 @@ npm ci --omit=dev
 systemctl reload app-api.service
 echo "Deployment complete."
 `,
-    'deployments/release-notes.md': `# Release 2.4.0 — Edge Cache & Sync
+    'deployments/release-notes.md': `# Release 2.4.0 — Dynamic Mounts & Sync
 
 ## Summary
-- Reduced container memory footprint by 38% on 2GB VPS nodes.
-- Added automated nightly snapshot sync to EU-Central bucket.
-- Enabled Brotli compression for static web assets.
-
-## Rollback Procedure
-1. Restore previous compose manifest from \`/backups/manifest-2026-12.json\`.
-2. Run \`docker compose up -d --remove-orphans\`.
+- Added live Settings configuration backed by \`strata.config.json\`.
+- Supported multi-location mounts (e.g. \`/mnt/hetzner\`, \`/\`) with per-mount Read-Only & Symlink controls.
+- Protected OS directories are strictly blocked from browsing or modification.
 `,
     'backups/manifest-2026-12.json': JSON.stringify(
       {
@@ -205,59 +270,51 @@ echo "Deployment complete."
     'notes/vps-runbook.md': `# VPS Maintenance Runbook
 
 ## Daily Checks
-- Verify Cloud Sync completed cleanly in **Cloud Sync** tab.
-- Confirm disk utilization stays under 80% capacity.
-- Review \`/configs/nginx.conf\` before reloading reverse proxy.
-
-## Useful Shortcuts
-- Press \`Ctrl/Cmd + X\` then \`Ctrl/Cmd + V\` to move files across folders.
-- Drag any row directly onto a folder or breadcrumb segment to move immediately.
-- Delete moves files safely to Trash with one-click Undo.
+- Open **Settings -> Locations & Mounts** to attach mounted drives such as \`/mnt/hetzner\` or \`/\`.
+- Verify live mount capacity bars in **Settings -> Security & System**.
+- Use **Cloud Sync** to mirror configs and snapshots off-server.
 `,
     'README.md': `# Strata VPS Workspace
 
-This directory is your managed VPS file root. Every create, move, edit, archive, delete, and cloud sync action operates directly on real files on disk.
-
-## Directories
-- \`configs/\` — Reverse proxy and container definitions
-- \`deployments/\` — Release scripts and changelogs
-- \`backups/\` — Backup manifests and archives
-- \`notes/\` — Server runbooks and operational documentation
+Manage local VPS directories, mounted storage boxes, and cloud sync remotes from one lightweight web interface.
 `,
   };
 
   for (const [rel, content] of Object.entries(starterFiles)) {
-    const abs = path.join(VPS_FILES_ROOT, rel);
+    const abs = path.join(DEFAULT_FILES_ROOT, rel);
     await fs.mkdir(path.dirname(abs), { recursive: true });
     await fs.writeFile(abs, content, 'utf8');
   }
 
-  // Create a real sample ZIP archive in backups/
   const sampleZip = zipSync({
     'db-schema.sql': new TextEncoder().encode('-- Snapshot schema\nCREATE TABLE health_check (id INT PRIMARY KEY, checked_at TIMESTAMP);\n'),
     'env-template.txt': new TextEncoder().encode('NODE_ENV=production\nPORT=3000\n'),
   });
-  await fs.writeFile(path.join(VPS_FILES_ROOT, 'backups/schema-snapshot.zip'), Buffer.from(sampleZip));
+  await fs.writeFile(path.join(DEFAULT_FILES_ROOT, 'backups/schema-snapshot.zip'), Buffer.from(sampleZip));
 
-  // Star useful folders by default
   await saveWorkspaceState({
-    starred: ['configs', 'deployments', 'notes/vps-runbook.md'],
+    starred: [
+      { locationId: 'vps-workspace', path: 'configs' },
+      { locationId: 'vps-workspace', path: 'deployments' },
+      { locationId: 'vps-workspace', path: 'notes/vps-runbook.md' },
+    ],
     recent: [
-      { path: 'notes/vps-runbook.md', openedAt: Date.now() - 1000 * 60 * 12 },
-      { path: 'configs/docker-compose.yml', openedAt: Date.now() - 1000 * 60 * 48 },
-      { path: 'deployments/release-notes.md', openedAt: Date.now() - 1000 * 60 * 95 },
+      { locationId: 'vps-workspace', path: 'notes/vps-runbook.md', openedAt: Date.now() - 1000 * 60 * 12 },
+      { locationId: 'vps-workspace', path: 'configs/docker-compose.yml', openedAt: Date.now() - 1000 * 60 * 48 },
     ],
   });
 }
 
-async function computeDirSize(absDir: string): Promise<number> {
+async function computeDirSize(absDir: string, depth: number = 0): Promise<number> {
+  if (depth > 8) return 0;
   let total = 0;
   try {
     const entries = await fs.readdir(absDir, { withFileTypes: true });
     for (const entry of entries) {
       const full = path.join(absDir, entry.name);
+      if (isPathProtected(full)) continue;
       if (entry.isDirectory()) {
-        total += await computeDirSize(full);
+        total += await computeDirSize(full, depth + 1);
       } else if (entry.isFile()) {
         const st = await fs.stat(full);
         total += st.size;
@@ -269,8 +326,33 @@ async function computeDirSize(absDir: string): Promise<number> {
   return total;
 }
 
-async function buildEntry(absPath: string, relPath: string, starredSet: Set<string>): Promise<FileEntry> {
-  const st = await fs.lstat(absPath);
+async function buildEntry(
+  location: LocationConfig,
+  absPath: string,
+  relPath: string,
+  starredSet: Set<string>
+): Promise<FileEntry | null> {
+  if (isPathProtected(absPath)) return null;
+
+  const lst = await fs.lstat(absPath);
+  const isSymlink = lst.isSymbolicLink();
+  let st = lst;
+
+  if (isSymlink) {
+    if (!location.followSymlinks) {
+      // Show symlink entry metadata without dereferencing outside root
+      st = lst;
+    } else {
+      try {
+        const real = await fs.realpath(absPath);
+        if (isPathProtected(real)) return null;
+        st = await fs.stat(absPath);
+      } catch {
+        st = lst;
+      }
+    }
+  }
+
   const isDirectory = st.isDirectory();
   const name = path.basename(relPath);
   const parentPath = relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : '';
@@ -287,10 +369,13 @@ async function buildEntry(absPath: string, relPath: string, starredSet: Set<stri
   }
 
   return {
+    locationId: location.id,
     name,
     path: relPath,
     parentPath,
     isDirectory,
+    isSymlink,
+    isHidden: name.startsWith('.'),
     size: isDirectory ? 0 : st.size,
     mtimeMs: st.mtimeMs,
     ctimeMs: st.ctimeMs,
@@ -300,65 +385,92 @@ async function buildEntry(absPath: string, relPath: string, starredSet: Set<stri
     modeSymbolic: symbolic,
     isTextEditable: !isDirectory && isTextEditable(name),
     isPreviewImage: !isDirectory && getSafeRasterMime(name) !== null,
-    starred: starredSet.has(relPath),
+    starred: starredSet.has(starKey(location.id, relPath)),
     itemCount,
   };
 }
 
-export async function listDirectory(relDir: string): Promise<FileEntry[]> {
-  const { absPath, relPath } = resolveSafePath(VPS_FILES_ROOT, relDir);
-  await assertRealPathInside(VPS_FILES_ROOT, absPath);
+export async function listDirectory(
+  relDir: string,
+  locationId?: string,
+  options?: { showHidden?: boolean }
+): Promise<{ location: LocationConfig; path: string; entries: FileEntry[] }> {
+  const location = getLocationById(locationId);
+  const cfg = getActiveConfig();
+  const showHidden = options?.showHidden ?? cfg.interface.showHiddenFiles;
+
+  const { absPath, relPath } = await resolveLocationPath(location, relDir, { mustExist: true });
   const st = await fs.stat(absPath);
   if (!st.isDirectory()) {
     throw new Error('Target path is not a directory');
   }
 
   const state = await getWorkspaceState();
-  const starredSet = new Set(state.starred);
+  const starredSet = normalizeStarredSet(state, cfg.locations[0]?.id || location.id);
   const names = await fs.readdir(absPath);
 
   const entries: FileEntry[] = [];
   for (const name of names) {
+    if (!showHidden && name.startsWith('.')) continue;
     const childAbs = path.join(absPath, name);
+    if (isPathProtected(childAbs)) continue;
     const childRel = relPath ? `${relPath}/${name}` : name;
     try {
-      entries.push(await buildEntry(childAbs, childRel, starredSet));
+      const built = await buildEntry(location, childAbs, childRel, starredSet);
+      if (built) entries.push(built);
     } catch {
-      // Skip unreadable entries
+      // Skip unreadable entries (e.g. root-only files on '/')
     }
   }
 
   entries.sort((a, b) => {
-    if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+    if (cfg.interface.foldersFirst && a.isDirectory !== b.isDirectory) {
+      return a.isDirectory ? -1 : 1;
+    }
     return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
   });
 
-  return entries;
+  return { location, path: relPath, entries };
 }
 
 export async function listAllEntriesRecursive(
   baseRel: string = '',
-  filter?: { query?: string; category?: string }
+  filter?: { query?: string; category?: string; locationId?: string; maxDepth?: number; maxResults?: number }
 ): Promise<FileEntry[]> {
+  const location = getLocationById(filter?.locationId);
+  const cfg = getActiveConfig();
+  const showHidden = cfg.interface.showHiddenFiles;
   const state = await getWorkspaceState();
-  const starredSet = new Set(state.starred);
+  const starredSet = normalizeStarredSet(state, cfg.locations[0]?.id || location.id);
   const results: FileEntry[] = [];
   const q = filter?.query?.trim().toLowerCase() || '';
+  const maxDepth = filter?.maxDepth ?? (location.path === path.sep ? 4 : 8);
+  const maxResults = filter?.maxResults ?? 300;
 
-  async function walk(curAbs: string, curRel: string) {
-    const names = await fs.readdir(curAbs);
+  async function walk(curAbs: string, curRel: string, depth: number) {
+    if (depth > maxDepth || results.length >= maxResults) return;
+    let names: string[];
+    try {
+      names = await fs.readdir(curAbs);
+    } catch {
+      return;
+    }
     for (const name of names) {
+      if (results.length >= maxResults) break;
+      if (!showHidden && name.startsWith('.')) continue;
       const childAbs = path.join(curAbs, name);
+      if (isPathProtected(childAbs)) continue;
       const childRel = curRel ? `${curRel}/${name}` : name;
       try {
-        const entry = await buildEntry(childAbs, childRel, starredSet);
+        const entry = await buildEntry(location, childAbs, childRel, starredSet);
+        if (!entry) continue;
         const matchesQuery = !q || entry.name.toLowerCase().includes(q) || entry.path.toLowerCase().includes(q);
         const matchesCat = !filter?.category || filter.category === 'all' || entry.category === filter.category;
         if (matchesQuery && matchesCat) {
           results.push(entry);
         }
-        if (entry.isDirectory) {
-          await walk(childAbs, childRel);
+        if (entry.isDirectory && !entry.isSymlink) {
+          await walk(childAbs, childRel, depth + 1);
         }
       } catch {
         // skip
@@ -366,93 +478,181 @@ export async function listAllEntriesRecursive(
     }
   }
 
-  const { absPath, relPath } = resolveSafePath(VPS_FILES_ROOT, baseRel);
-  await assertRealPathInside(VPS_FILES_ROOT, absPath);
-  await walk(absPath, relPath);
+  const { absPath, relPath } = await resolveLocationPath(location, baseRel, { mustExist: true });
+  await walk(absPath, relPath, 0);
   return results;
 }
 
 export async function getStarredEntries(): Promise<FileEntry[]> {
+  const cfg = getActiveConfig();
   const state = await getWorkspaceState();
-  const starredSet = new Set(state.starred);
+  const defaultLocId = cfg.locations[0]?.id || 'vps-workspace';
+  const starredSet = normalizeStarredSet(state, defaultLocId);
   const items: FileEntry[] = [];
-  for (const rel of state.starred) {
+
+  for (const raw of state.starred) {
+    const locId = typeof raw === 'string' ? defaultLocId : raw.locationId || defaultLocId;
+    const rel = typeof raw === 'string' ? raw : raw.path;
     try {
-      const { absPath, relPath } = resolveSafePath(VPS_FILES_ROOT, rel);
-      await assertRealPathInside(VPS_FILES_ROOT, absPath);
-      items.push(await buildEntry(absPath, relPath, starredSet));
+      const location = getLocationById(locId);
+      const { absPath, relPath } = await resolveLocationPath(location, rel, { mustExist: true });
+      const entry = await buildEntry(location, absPath, relPath, starredSet);
+      if (entry) items.push(entry);
     } catch {
-      // File may have been deleted
+      // Skip deleted or removed locations
     }
   }
   return items;
 }
 
 export async function getRecentEntries(): Promise<FileEntry[]> {
+  const cfg = getActiveConfig();
   const state = await getWorkspaceState();
-  const starredSet = new Set(state.starred);
+  const defaultLocId = cfg.locations[0]?.id || 'vps-workspace';
+  const starredSet = normalizeStarredSet(state, defaultLocId);
   const items: FileEntry[] = [];
   const seen = new Set<string>();
 
   for (const rec of state.recent) {
-    if (seen.has(rec.path)) continue;
+    const locId = rec.locationId || defaultLocId;
+    const key = starKey(locId, rec.path);
+    if (seen.has(key)) continue;
     try {
-      const { absPath, relPath } = resolveSafePath(VPS_FILES_ROOT, rec.path);
-      await assertRealPathInside(VPS_FILES_ROOT, absPath);
-      items.push(await buildEntry(absPath, relPath, starredSet));
-      seen.add(rec.path);
+      const location = getLocationById(locId);
+      const { absPath, relPath } = await resolveLocationPath(location, rec.path, { mustExist: true });
+      const entry = await buildEntry(location, absPath, relPath, starredSet);
+      if (entry) {
+        items.push(entry);
+        seen.add(key);
+      }
     } catch {
       // skip
     }
   }
 
-  // Also include most recently modified files if recent list is short
   if (items.length < 10) {
-    const all = await listAllEntriesRecursive('');
-    const filesOnly = all.filter((e) => !e.isDirectory && !seen.has(e.path));
-    filesOnly.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    for (const f of filesOnly.slice(0, 12 - items.length)) {
-      items.push(f);
+    try {
+      const all = await listAllEntriesRecursive('', { locationId: defaultLocId, maxDepth: 4, maxResults: 100 });
+      const filesOnly = all.filter((e) => !e.isDirectory && !seen.has(starKey(e.locationId, e.path)));
+      filesOnly.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (const f of filesOnly.slice(0, 12 - items.length)) {
+        items.push(f);
+      }
+    } catch {
+      // ignore
     }
   }
 
   return items;
 }
 
-export async function buildFolderTree(): Promise<FolderTreeNode> {
-  async function walk(absDir: string, relDir: string, name: string): Promise<FolderTreeNode> {
+export async function buildFolderTree(locationId?: string, maxDepth: number = 3): Promise<FolderTreeNode> {
+  const location = getLocationById(locationId);
+  const showHidden = getActiveConfig().interface.showHiddenFiles;
+
+  async function walk(absDir: string, relDir: string, name: string, depth: number): Promise<FolderTreeNode> {
     const children: FolderTreeNode[] = [];
-    const entries = await fs.readdir(absDir, { withFileTypes: true });
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (entry.isDirectory()) {
-        const childRel = relDir ? `${relDir}/${entry.name}` : entry.name;
-        children.push(await walk(path.join(absDir, entry.name), childRel, entry.name));
-      }
+    if (depth >= maxDepth) {
+      return { locationId: location.id, name, path: relDir, children };
     }
-    return { name, path: relDir, children };
+    try {
+      const entries = await fs.readdir(absDir, { withFileTypes: true });
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      let count = 0;
+      for (const entry of entries) {
+        if (count >= 40) break;
+        if (!showHidden && entry.name.startsWith('.')) continue;
+        if (!entry.isDirectory()) continue;
+        const childAbs = path.join(absDir, entry.name);
+        if (isPathProtected(childAbs)) continue;
+        const childRel = relDir ? `${relDir}/${entry.name}` : entry.name;
+        children.push(await walk(childAbs, childRel, entry.name, depth + 1));
+        count++;
+      }
+    } catch {
+      // unreadable subfolder
+    }
+    return { locationId: location.id, name, path: relDir, children };
   }
-  return walk(VPS_FILES_ROOT, '', 'VPS Root');
+
+  return walk(location.path, '', location.label, 0);
 }
 
-export async function createFolder(parentRel: string, name: string): Promise<FileEntry> {
+async function resolveConflictTarget(
+  destDirAbs: string,
+  baseName: string,
+  behavior: ConflictBehavior
+): Promise<{ finalName: string; overwrite: boolean }> {
+  const candidateAbs = path.join(destDirAbs, baseName);
+  try {
+    await fs.access(candidateAbs);
+  } catch {
+    return { finalName: baseName, overwrite: false };
+  }
+
+  if (behavior === 'overwrite') {
+    return { finalName: baseName, overwrite: true };
+  }
+  if (behavior === 'ask') {
+    const err = new Error(`"${baseName}" already exists in the destination folder.`) as Error & {
+      code?: string;
+      conflictName?: string;
+    };
+    err.code = 'CONFLICT';
+    err.conflictName = baseName;
+    throw err;
+  }
+
+  const ext = path.extname(baseName);
+  const stem = ext ? baseName.slice(0, -ext.length) : baseName;
+  let counter = 1;
+  while (true) {
+    const candidate = `${stem} (${counter})${ext}`;
+    try {
+      await fs.access(path.join(destDirAbs, candidate));
+      counter++;
+    } catch {
+      return { finalName: candidate, overwrite: false };
+    }
+  }
+}
+
+export async function createFolder(parentRel: string, name: string, locationId?: string): Promise<FileEntry> {
+  const location = getLocationById(locationId);
   const safeName = validateEntryName(name);
-  const { absPath: parentAbs, relPath: cleanParent } = resolveSafePath(VPS_FILES_ROOT, parentRel);
-  await assertRealPathInside(VPS_FILES_ROOT, parentAbs);
+  const { relPath: cleanParent } = await resolveLocationPath(location, parentRel, {
+    mustExist: true,
+    requireWritable: true,
+  });
   const targetRel = cleanParent ? `${cleanParent}/${safeName}` : safeName;
-  const { absPath: targetAbs } = resolveSafePath(VPS_FILES_ROOT, targetRel);
+  const { absPath: targetAbs } = await resolveLocationPath(location, targetRel, { requireWritable: true });
 
   await fs.mkdir(targetAbs, { recursive: false });
   const state = await getWorkspaceState();
-  return buildEntry(targetAbs, targetRel, new Set(state.starred));
+  const entry = await buildEntry(
+    location,
+    targetAbs,
+    targetRel,
+    normalizeStarredSet(state, getActiveConfig().locations[0]?.id || location.id)
+  );
+  if (!entry) throw new Error('Folder created in protected scope');
+  return entry;
 }
 
-export async function createFile(parentRel: string, name: string, content: string = ''): Promise<FileEntry> {
+export async function createFile(
+  parentRel: string,
+  name: string,
+  content: string = '',
+  locationId?: string
+): Promise<FileEntry> {
+  const location = getLocationById(locationId);
   const safeName = validateEntryName(name);
-  const { absPath: parentAbs, relPath: cleanParent } = resolveSafePath(VPS_FILES_ROOT, parentRel);
-  await assertRealPathInside(VPS_FILES_ROOT, parentAbs);
+  const { relPath: cleanParent } = await resolveLocationPath(location, parentRel, {
+    mustExist: true,
+    requireWritable: true,
+  });
   const targetRel = cleanParent ? `${cleanParent}/${safeName}` : safeName;
-  const { absPath: targetAbs } = resolveSafePath(VPS_FILES_ROOT, targetRel);
+  const { absPath: targetAbs } = await resolveLocationPath(location, targetRel, { requireWritable: true });
 
   try {
     await fs.access(targetAbs);
@@ -462,45 +662,172 @@ export async function createFile(parentRel: string, name: string, content: strin
   }
 
   await fs.writeFile(targetAbs, content, 'utf8');
-  await recordRecentPath(targetRel);
+  await recordRecentPath(location.id, targetRel);
   const state = await getWorkspaceState();
-  return buildEntry(targetAbs, targetRel, new Set(state.starred));
+  const entry = await buildEntry(
+    location,
+    targetAbs,
+    targetRel,
+    normalizeStarredSet(state, getActiveConfig().locations[0]?.id || location.id)
+  );
+  if (!entry) throw new Error('File inaccessible');
+  return entry;
 }
 
-export async function readTextFile(relPath: string): Promise<{ entry: FileEntry; content: string; sha256: string }> {
-  const { absPath, relPath: cleanRel } = resolveSafePath(VPS_FILES_ROOT, relPath);
-  await assertRealPathInside(VPS_FILES_ROOT, absPath);
+export async function saveUploadedBuffer(
+  targetDirRel: string,
+  originalName: string,
+  buffer: Buffer,
+  locationId?: string,
+  conflictOverride?: ConflictBehavior
+): Promise<string> {
+  const location = getLocationById(locationId);
+  const cfg = getActiveConfig();
+  const maxBytes = cfg.transfers.maxFileSizeMb > 0 ? cfg.transfers.maxFileSizeMb * 1024 * 1024 : Infinity;
+  if (buffer.length > maxBytes) {
+    throw new Error(`File "${originalName}" exceeds the configured ${cfg.transfers.maxFileSizeMb} MB limit.`);
+  }
+
+  const { absPath: dirAbs, relPath: cleanDir } = await resolveLocationPath(location, targetDirRel, {
+    mustExist: true,
+    requireWritable: true,
+  });
+
+  const safeName = validateEntryName(path.basename(originalName));
+  const behavior = conflictOverride || cfg.transfers.conflictBehavior;
+  const { finalName } = await resolveConflictTarget(dirAbs, safeName, behavior);
+  const destRel = cleanDir ? `${cleanDir}/${finalName}` : finalName;
+  const { absPath: destAbs } = await resolveLocationPath(location, destRel, { requireWritable: true });
+
+  await fs.writeFile(destAbs, buffer);
+  return destRel;
+}
+
+export async function storeUploadChunk(uploadId: string, chunkIndex: number, buffer: Buffer): Promise<void> {
+  const safeId = validateEntryName(uploadId);
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex > 50000) {
+    throw new Error('Invalid chunk index');
+  }
+  const chunkDir = path.join(CHUNKS_DIR, safeId);
+  await fs.mkdir(chunkDir, { recursive: true });
+  await fs.writeFile(path.join(chunkDir, `part_${String(chunkIndex).padStart(6, '0')}`), buffer);
+}
+
+export async function assembleUploadChunks(params: {
+  uploadId: string;
+  totalChunks: number;
+  fileName: string;
+  targetDirRel: string;
+  locationId?: string;
+  conflictOverride?: ConflictBehavior;
+}): Promise<string> {
+  const safeId = validateEntryName(params.uploadId);
+  const location = getLocationById(params.locationId);
+  const cfg = getActiveConfig();
+  const maxBytes = cfg.transfers.maxFileSizeMb > 0 ? cfg.transfers.maxFileSizeMb * 1024 * 1024 : Infinity;
+
+  const { absPath: dirAbs, relPath: cleanDir } = await resolveLocationPath(location, params.targetDirRel, {
+    mustExist: true,
+    requireWritable: true,
+  });
+
+  const safeName = validateEntryName(path.basename(params.fileName));
+  const behavior = params.conflictOverride || cfg.transfers.conflictBehavior;
+  const { finalName } = await resolveConflictTarget(dirAbs, safeName, behavior);
+  const destRel = cleanDir ? `${cleanDir}/${finalName}` : finalName;
+  const { absPath: destAbs } = await resolveLocationPath(location, destRel, { requireWritable: true });
+
+  const chunkDir = path.join(CHUNKS_DIR, safeId);
+  let totalWritten = 0;
+
+  const fh = await fs.open(destAbs, 'w');
+  try {
+    for (let i = 0; i < params.totalChunks; i++) {
+      const partPath = path.join(chunkDir, `part_${String(i).padStart(6, '0')}`);
+      const partBuf = await fs.readFile(partPath);
+      totalWritten += partBuf.length;
+      if (totalWritten > maxBytes) {
+        throw new Error(`Uploaded file exceeds configured ${cfg.transfers.maxFileSizeMb} MB limit.`);
+      }
+      await fh.write(partBuf);
+    }
+  } catch (err) {
+    await fh.close().catch(() => {});
+    await fs.rm(destAbs, { force: true }).catch(() => {});
+    await fs.rm(chunkDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+
+  await fh.close();
+  await fs.rm(chunkDir, { recursive: true, force: true }).catch(() => {});
+  return destRel;
+}
+
+export async function readTextFile(
+  relPath: string,
+  locationId?: string
+): Promise<{ entry: FileEntry; content: string; sha256: string }> {
+  const location = getLocationById(locationId);
+  const { absPath, relPath: cleanRel } = await resolveLocationPath(location, relPath, { mustExist: true });
   const st = await fs.stat(absPath);
   if (st.isDirectory()) throw new Error('Cannot read directory as text');
   if (st.size > 2 * 1024 * 1024) throw new Error('File exceeds 2 MB inline editor limit');
 
   const buf = await fs.readFile(absPath);
   const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-  await recordRecentPath(cleanRel);
+  await recordRecentPath(location.id, cleanRel);
   const state = await getWorkspaceState();
-  const entry = await buildEntry(absPath, cleanRel, new Set(state.starred));
+  const entry = await buildEntry(
+    location,
+    absPath,
+    cleanRel,
+    normalizeStarredSet(state, getActiveConfig().locations[0]?.id || location.id)
+  );
+  if (!entry) throw new Error('Access blocked');
   return { entry, content: buf.toString('utf8'), sha256 };
 }
 
-export async function writeTextFile(relPath: string, content: string): Promise<{ entry: FileEntry; sha256: string }> {
-  const { absPath, relPath: cleanRel } = resolveSafePath(VPS_FILES_ROOT, relPath);
-  await assertRealPathInside(VPS_FILES_ROOT, absPath);
+export async function writeTextFile(
+  relPath: string,
+  content: string,
+  locationId?: string
+): Promise<{ entry: FileEntry; sha256: string }> {
+  const location = getLocationById(locationId);
+  const { absPath, relPath: cleanRel } = await resolveLocationPath(location, relPath, {
+    mustExist: true,
+    requireWritable: true,
+  });
   const st = await fs.stat(absPath);
   if (st.isDirectory()) throw new Error('Cannot write text to a directory');
 
   await fs.writeFile(absPath, content, 'utf8');
   const sha256 = crypto.createHash('sha256').update(content, 'utf8').digest('hex');
-  await recordRecentPath(cleanRel);
+  await recordRecentPath(location.id, cleanRel);
   const state = await getWorkspaceState();
-  const entry = await buildEntry(absPath, cleanRel, new Set(state.starred));
+  const entry = await buildEntry(
+    location,
+    absPath,
+    cleanRel,
+    normalizeStarredSet(state, getActiveConfig().locations[0]?.id || location.id)
+  );
+  if (!entry) throw new Error('Access blocked');
   return { entry, sha256 };
 }
 
-export async function getFileDetails(relPath: string): Promise<{ entry: FileEntry; sha256: string | null }> {
-  const { absPath, relPath: cleanRel } = resolveSafePath(VPS_FILES_ROOT, relPath);
-  await assertRealPathInside(VPS_FILES_ROOT, absPath);
+export async function getFileDetails(
+  relPath: string,
+  locationId?: string
+): Promise<{ entry: FileEntry; sha256: string | null }> {
+  const location = getLocationById(locationId);
+  const { absPath, relPath: cleanRel } = await resolveLocationPath(location, relPath, { mustExist: true });
   const state = await getWorkspaceState();
-  const entry = await buildEntry(absPath, cleanRel, new Set(state.starred));
+  const entry = await buildEntry(
+    location,
+    absPath,
+    cleanRel,
+    normalizeStarredSet(state, getActiveConfig().locations[0]?.id || location.id)
+  );
+  if (!entry) throw new Error('Access blocked');
   let sha256: string | null = null;
   if (!entry.isDirectory && entry.size <= 25 * 1024 * 1024) {
     sha256 = await sha256File(absPath);
@@ -508,15 +835,18 @@ export async function getFileDetails(relPath: string): Promise<{ entry: FileEntr
   return { entry, sha256 };
 }
 
-export async function renameEntry(relPath: string, newName: string): Promise<FileEntry> {
+export async function renameEntry(relPath: string, newName: string, locationId?: string): Promise<FileEntry> {
+  const location = getLocationById(locationId);
   const safeNewName = validateEntryName(newName);
-  const { absPath: oldAbs, relPath: oldRel } = resolveSafePath(VPS_FILES_ROOT, relPath);
-  if (!oldRel) throw new Error('Cannot rename root directory');
-  await assertRealPathInside(VPS_FILES_ROOT, oldAbs);
+  const { absPath: oldAbs, relPath: oldRel } = await resolveLocationPath(location, relPath, {
+    mustExist: true,
+    requireWritable: true,
+  });
+  if (!oldRel) throw new Error('Cannot rename location root directory');
 
   const parentRel = oldRel.includes('/') ? oldRel.slice(0, oldRel.lastIndexOf('/')) : '';
   const newRel = parentRel ? `${parentRel}/${safeNewName}` : safeNewName;
-  const { absPath: newAbs } = resolveSafePath(VPS_FILES_ROOT, newRel);
+  const { absPath: newAbs } = await resolveLocationPath(location, newRel, { requireWritable: true });
 
   if (oldAbs !== newAbs) {
     try {
@@ -525,112 +855,172 @@ export async function renameEntry(relPath: string, newName: string): Promise<Fil
     } catch (err) {
       if (err instanceof Error && err.message.includes('already exists')) throw err;
     }
-    await fs.rename(oldAbs, newAbs);
-    await updateMetadataPaths(oldRel, newRel);
+    await safeMoveFs(oldAbs, newAbs);
+    await updateMetadataPaths(location.id, oldRel, location.id, newRel);
   }
 
   const state = await getWorkspaceState();
-  return buildEntry(newAbs, newRel, new Set(state.starred));
+  const entry = await buildEntry(
+    location,
+    newAbs,
+    newRel,
+    normalizeStarredSet(state, getActiveConfig().locations[0]?.id || location.id)
+  );
+  if (!entry) throw new Error('Access blocked');
+  return entry;
 }
 
-async function updateMetadataPaths(oldRel: string, newRel: string): Promise<void> {
+async function updateMetadataPaths(
+  oldLocId: string,
+  oldRel: string,
+  newLocId: string,
+  newRel: string
+): Promise<void> {
   const state = await getWorkspaceState();
-  const remap = (p: string) => {
-    if (p === oldRel) return newRel;
-    if (p.startsWith(oldRel + '/')) return newRel + p.slice(oldRel.length);
-    return p;
+  const defaultLocId = getActiveConfig().locations[0]?.id || 'vps-workspace';
+  const remap = (locId: string, p: string) => {
+    if (locId !== oldLocId) return { locationId: locId, path: p };
+    if (p === oldRel) return { locationId: newLocId, path: newRel };
+    if (p.startsWith(oldRel + '/')) return { locationId: newLocId, path: newRel + p.slice(oldRel.length) };
+    return { locationId: locId, path: p };
   };
-  state.starred = Array.from(new Set(state.starred.map(remap)));
-  state.recent = state.recent.map((r) => ({ ...r, path: remap(r.path) }));
+
+  state.starred = state.starred.map((s) => {
+    const locId = typeof s === 'string' ? defaultLocId : s.locationId || defaultLocId;
+    const p = typeof s === 'string' ? s : s.path;
+    return remap(locId, p);
+  });
+  state.recent = state.recent.map((r) => {
+    const mapped = remap(r.locationId || defaultLocId, r.path);
+    return { ...r, locationId: mapped.locationId, path: mapped.path };
+  });
   await saveWorkspaceState(state);
 }
 
-async function uniqueDestinationPath(destDirAbs: string, baseName: string): Promise<string> {
-  const ext = path.extname(baseName);
-  const stem = ext ? baseName.slice(0, -ext.length) : baseName;
-  let candidate = baseName;
-  let counter = 1;
-  while (true) {
-    try {
-      await fs.access(path.join(destDirAbs, candidate));
-      candidate = `${stem} (${counter})${ext}`;
-      counter++;
-    } catch {
-      return candidate;
-    }
-  }
-}
+export async function moveEntries(
+  sourcePaths: string[],
+  destDirRel: string,
+  options?: { sourceLocationId?: string; destLocationId?: string; conflictBehavior?: ConflictBehavior }
+): Promise<{ moved: Array<{ from: string; to: string }> }> {
+  const srcLoc = getLocationById(options?.sourceLocationId);
+  const dstLoc = getLocationById(options?.destLocationId ?? options?.sourceLocationId);
+  const cfg = getActiveConfig();
+  const behavior = options?.conflictBehavior || cfg.transfers.conflictBehavior;
 
-export async function moveEntries(sourcePaths: string[], destDirRel: string): Promise<{ moved: Array<{ from: string; to: string }> }> {
-  const { absPath: destDirAbs, relPath: cleanDestRel } = resolveSafePath(VPS_FILES_ROOT, destDirRel);
-  await assertRealPathInside(VPS_FILES_ROOT, destDirAbs);
+  if (srcLoc.readOnly) {
+    throw new Error(`Source location "${srcLoc.label}" is Read-Only and items cannot be moved out.`);
+  }
+  const { absPath: destDirAbs, relPath: cleanDestRel } = await resolveLocationPath(dstLoc, destDirRel, {
+    mustExist: true,
+    requireWritable: true,
+  });
   const destStat = await fs.stat(destDirAbs);
   if (!destStat.isDirectory()) throw new Error('Destination must be a folder');
 
   const moved: Array<{ from: string; to: string }> = [];
 
   for (const src of sourcePaths) {
-    const { absPath: srcAbs, relPath: srcRel } = resolveSafePath(VPS_FILES_ROOT, src);
-    if (!srcRel) throw new Error('Cannot move root directory');
-    await assertRealPathInside(VPS_FILES_ROOT, srcAbs);
+    const { absPath: srcAbs, relPath: srcRel } = await resolveLocationPath(srcLoc, src, {
+      mustExist: true,
+      requireWritable: true,
+    });
+    if (!srcRel) throw new Error('Cannot move location root directory');
 
-    if (cleanDestRel === srcRel || cleanDestRel.startsWith(srcRel + '/')) {
+    if (srcLoc.id === dstLoc.id && (cleanDestRel === srcRel || cleanDestRel.startsWith(srcRel + '/'))) {
       throw new Error(`Cannot move "${path.basename(srcRel)}" into itself`);
     }
 
     const srcParent = srcRel.includes('/') ? srcRel.slice(0, srcRel.lastIndexOf('/')) : '';
-    if (srcParent === cleanDestRel) {
+    if (srcLoc.id === dstLoc.id && srcParent === cleanDestRel) {
       continue;
     }
 
-    const uniqueName = await uniqueDestinationPath(destDirAbs, path.basename(srcRel));
-    const finalRel = cleanDestRel ? `${cleanDestRel}/${uniqueName}` : uniqueName;
-    const { absPath: finalAbs } = resolveSafePath(VPS_FILES_ROOT, finalRel);
+    const { finalName, overwrite } = await resolveConflictTarget(destDirAbs, path.basename(srcRel), behavior);
+    const finalRel = cleanDestRel ? `${cleanDestRel}/${finalName}` : finalName;
+    const { absPath: finalAbs } = await resolveLocationPath(dstLoc, finalRel, { requireWritable: true });
 
-    await fs.rename(srcAbs, finalAbs);
-    await updateMetadataPaths(srcRel, finalRel);
+    if (overwrite) {
+      await fs.rm(finalAbs, { recursive: true, force: true });
+    }
+    await safeMoveFs(srcAbs, finalAbs);
+    await updateMetadataPaths(srcLoc.id, srcRel, dstLoc.id, finalRel);
     moved.push({ from: srcRel, to: finalRel });
   }
 
   return { moved };
 }
 
-export async function copyEntries(sourcePaths: string[], destDirRel: string): Promise<{ copied: Array<{ from: string; to: string }> }> {
-  const { absPath: destDirAbs, relPath: cleanDestRel } = resolveSafePath(VPS_FILES_ROOT, destDirRel);
-  await assertRealPathInside(VPS_FILES_ROOT, destDirAbs);
+export async function copyEntries(
+  sourcePaths: string[],
+  destDirRel: string,
+  options?: { sourceLocationId?: string; destLocationId?: string; conflictBehavior?: ConflictBehavior }
+): Promise<{ copied: Array<{ from: string; to: string }> }> {
+  const srcLoc = getLocationById(options?.sourceLocationId);
+  const dstLoc = getLocationById(options?.destLocationId ?? options?.sourceLocationId);
+  const cfg = getActiveConfig();
+  const behavior = options?.conflictBehavior || cfg.transfers.conflictBehavior;
+
+  const { absPath: destDirAbs, relPath: cleanDestRel } = await resolveLocationPath(dstLoc, destDirRel, {
+    mustExist: true,
+    requireWritable: true,
+  });
   const destStat = await fs.stat(destDirAbs);
   if (!destStat.isDirectory()) throw new Error('Destination must be a folder');
 
   const copied: Array<{ from: string; to: string }> = [];
 
   for (const src of sourcePaths) {
-    const { absPath: srcAbs, relPath: srcRel } = resolveSafePath(VPS_FILES_ROOT, src);
-    if (!srcRel) throw new Error('Cannot copy root directory');
-    await assertRealPathInside(VPS_FILES_ROOT, srcAbs);
+    const { absPath: srcAbs, relPath: srcRel } = await resolveLocationPath(srcLoc, src, { mustExist: true });
+    if (!srcRel) throw new Error('Cannot copy location root directory');
 
-    if (cleanDestRel === srcRel || cleanDestRel.startsWith(srcRel + '/')) {
+    if (srcLoc.id === dstLoc.id && (cleanDestRel === srcRel || cleanDestRel.startsWith(srcRel + '/'))) {
       throw new Error(`Cannot copy "${path.basename(srcRel)}" into itself`);
     }
 
-    const uniqueName = await uniqueDestinationPath(destDirAbs, path.basename(srcRel));
-    const finalRel = cleanDestRel ? `${cleanDestRel}/${uniqueName}` : uniqueName;
-    const { absPath: finalAbs } = resolveSafePath(VPS_FILES_ROOT, finalRel);
+    const { finalName, overwrite } = await resolveConflictTarget(destDirAbs, path.basename(srcRel), behavior);
+    const finalRel = cleanDestRel ? `${cleanDestRel}/${finalName}` : finalName;
+    const { absPath: finalAbs } = await resolveLocationPath(dstLoc, finalRel, { requireWritable: true });
 
-    await fs.cp(srcAbs, finalAbs, { recursive: true, errorOnExist: true });
+    await fs.cp(srcAbs, finalAbs, { recursive: true, force: overwrite, errorOnExist: !overwrite });
     copied.push({ from: srcRel, to: finalRel });
   }
 
   return { copied };
 }
 
-export async function moveToTrash(pathsToDelete: string[]): Promise<TrashItem[]> {
+export async function deleteOrTrashEntries(
+  pathsToDelete: string[],
+  locationId?: string
+): Promise<{ trashed: TrashItem[]; deletedDirectly: string[] }> {
+  const location = getLocationById(locationId);
+  if (location.readOnly) {
+    throw new Error(`Location "${location.label}" is locked in Read-Only mode.`);
+  }
+
+  const trashed: TrashItem[] = [];
+  const deletedDirectly: string[] = [];
+
+  if (!location.trashEnabled) {
+    for (const rel of pathsToDelete) {
+      const { absPath, relPath: cleanRel } = await resolveLocationPath(location, rel, {
+        mustExist: true,
+        requireWritable: true,
+      });
+      if (!cleanRel) throw new Error('Cannot delete location root directory');
+      await fs.rm(absPath, { recursive: true, force: false });
+      deletedDirectly.push(cleanRel);
+    }
+    return { trashed, deletedDirectly };
+  }
+
   const index = await getTrashIndex();
-  const created: TrashItem[] = [];
 
   for (const rel of pathsToDelete) {
-    const { absPath, relPath: cleanRel } = resolveSafePath(VPS_FILES_ROOT, rel);
-    if (!cleanRel) throw new Error('Cannot delete root directory');
-    await assertRealPathInside(VPS_FILES_ROOT, absPath);
+    const { absPath, relPath: cleanRel } = await resolveLocationPath(location, rel, {
+      mustExist: true,
+      requireWritable: true,
+    });
+    if (!cleanRel) throw new Error('Cannot delete location root directory');
 
     const st = await fs.lstat(absPath);
     const id = crypto.randomUUID();
@@ -638,10 +1028,12 @@ export async function moveToTrash(pathsToDelete: string[]): Promise<TrashItem[]>
     const trashTarget = path.join(TRASH_DIR, storedName);
     const size = st.isDirectory() ? await computeDirSize(absPath) : st.size;
 
-    await fs.rename(absPath, trashTarget);
+    await safeMoveFs(absPath, trashTarget);
 
     const item: TrashItem = {
       id,
+      locationId: location.id,
+      locationLabel: location.label,
       name: path.basename(cleanRel),
       originalPath: cleanRel,
       isDirectory: st.isDirectory(),
@@ -650,11 +1042,11 @@ export async function moveToTrash(pathsToDelete: string[]): Promise<TrashItem[]>
       storedName,
     };
     index.unshift(item);
-    created.push(item);
+    trashed.push(item);
   }
 
   await saveTrashIndex(index);
-  return created;
+  return { trashed, deletedDirectly };
 }
 
 export async function restoreFromTrash(ids: string[]): Promise<{ restored: string[] }> {
@@ -668,18 +1060,26 @@ export async function restoreFromTrash(ids: string[]): Promise<{ restored: strin
       remaining.push(item);
       continue;
     }
+
+    const location = getLocationById(item.locationId);
+    if (location.readOnly) {
+      throw new Error(`Cannot restore "${item.name}" because "${location.label}" is Read-Only.`);
+    }
+
     const storedAbs = path.join(TRASH_DIR, item.storedName);
     const parentRel = item.originalPath.includes('/')
       ? item.originalPath.slice(0, item.originalPath.lastIndexOf('/'))
       : '';
-    const { absPath: parentAbs, relPath: cleanParent } = resolveSafePath(VPS_FILES_ROOT, parentRel);
+    const { absPath: parentAbs, relPath: cleanParent } = await resolveLocationPath(location, parentRel, {
+      requireWritable: true,
+    });
     await fs.mkdir(parentAbs, { recursive: true });
 
-    const finalName = await uniqueDestinationPath(parentAbs, item.name);
+    const { finalName } = await resolveConflictTarget(parentAbs, item.name, 'auto-rename');
     const finalRel = cleanParent ? `${cleanParent}/${finalName}` : finalName;
-    const { absPath: destAbs } = resolveSafePath(VPS_FILES_ROOT, finalRel);
+    const { absPath: destAbs } = await resolveLocationPath(location, finalRel, { requireWritable: true });
 
-    await fs.rename(storedAbs, destAbs);
+    await safeMoveFs(storedAbs, destAbs);
     restored.push(finalRel);
   }
 
@@ -717,20 +1117,31 @@ export async function emptyTrash(): Promise<{ deletedCount: number }> {
   return { deletedCount: index.length };
 }
 
-export async function chmodEntry(relPath: string, octalStr: string): Promise<FileEntry> {
+export async function chmodEntry(relPath: string, octalStr: string, locationId?: string): Promise<FileEntry> {
   if (!/^[0-7]{3}$/.test(octalStr)) {
     throw new Error('Permissions must be a 3-digit octal string (e.g. 644 or 755)');
   }
-  const { absPath, relPath: cleanRel } = resolveSafePath(VPS_FILES_ROOT, relPath);
+  const location = getLocationById(locationId);
+  const { absPath, relPath: cleanRel } = await resolveLocationPath(location, relPath, {
+    mustExist: true,
+    requireWritable: true,
+  });
   if (!cleanRel) throw new Error('Cannot change root directory permissions');
-  await assertRealPathInside(VPS_FILES_ROOT, absPath);
 
   await fs.chmod(absPath, parseInt(octalStr, 8));
   const state = await getWorkspaceState();
-  return buildEntry(absPath, cleanRel, new Set(state.starred));
+  const entry = await buildEntry(
+    location,
+    absPath,
+    cleanRel,
+    normalizeStarredSet(state, getActiveConfig().locations[0]?.id || location.id)
+  );
+  if (!entry) throw new Error('Access blocked');
+  return entry;
 }
 
 async function collectFilesForZip(absTarget: string, prefix: string, out: Record<string, Uint8Array>): Promise<void> {
+  if (isPathProtected(absTarget)) return;
   const st = await fs.stat(absTarget);
   if (st.isDirectory()) {
     const entries = await fs.readdir(absTarget);
@@ -746,45 +1157,70 @@ async function collectFilesForZip(absTarget: string, prefix: string, out: Record
   }
 }
 
-export async function buildZipBuffer(relPaths: string[]): Promise<Buffer> {
+export async function buildZipBuffer(relPaths: string[], locationId?: string): Promise<Buffer> {
+  const location = getLocationById(locationId);
   const zipInput: Record<string, Uint8Array> = {};
   for (const rel of relPaths) {
-    const { absPath, relPath: cleanRel } = resolveSafePath(VPS_FILES_ROOT, rel);
+    const { absPath, relPath: cleanRel } = await resolveLocationPath(location, rel, { mustExist: true });
     if (!cleanRel) continue;
-    await assertRealPathInside(VPS_FILES_ROOT, absPath);
     await collectFilesForZip(absPath, path.basename(cleanRel), zipInput);
   }
   const zipped = zipSync(zipInput, { level: 6 });
   return Buffer.from(zipped);
 }
 
-export async function compressEntriesToZip(relPaths: string[], destDirRel: string, archiveName: string): Promise<FileEntry> {
+export async function compressEntriesToZip(
+  relPaths: string[],
+  destDirRel: string,
+  archiveName: string,
+  locationId?: string
+): Promise<FileEntry> {
+  const location = getLocationById(locationId);
   let cleanName = validateEntryName(archiveName);
   if (!cleanName.toLowerCase().endsWith('.zip')) {
     cleanName += '.zip';
   }
-  const { absPath: destDirAbs, relPath: cleanDestRel } = resolveSafePath(VPS_FILES_ROOT, destDirRel);
-  await assertRealPathInside(VPS_FILES_ROOT, destDirAbs);
+  const { absPath: destDirAbs, relPath: cleanDestRel } = await resolveLocationPath(location, destDirRel, {
+    mustExist: true,
+    requireWritable: true,
+  });
 
-  const uniqueName = await uniqueDestinationPath(destDirAbs, cleanName);
-  const targetRel = cleanDestRel ? `${cleanDestRel}/${uniqueName}` : uniqueName;
-  const { absPath: targetAbs } = resolveSafePath(VPS_FILES_ROOT, targetRel);
+  const { finalName } = await resolveConflictTarget(destDirAbs, cleanName, 'auto-rename');
+  const targetRel = cleanDestRel ? `${cleanDestRel}/${finalName}` : finalName;
+  const { absPath: targetAbs } = await resolveLocationPath(location, targetRel, { requireWritable: true });
 
-  const buf = await buildZipBuffer(relPaths);
+  const buf = await buildZipBuffer(relPaths, location.id);
   await fs.writeFile(targetAbs, buf);
 
   const state = await getWorkspaceState();
-  return buildEntry(targetAbs, targetRel, new Set(state.starred));
+  const entry = await buildEntry(
+    location,
+    targetAbs,
+    targetRel,
+    normalizeStarredSet(state, getActiveConfig().locations[0]?.id || location.id)
+  );
+  if (!entry) throw new Error('Access blocked');
+  return entry;
 }
 
-export async function extractZipArchive(zipRelPath: string, destDirRel?: string): Promise<{ extractedTo: string; fileCount: number }> {
-  const { absPath: zipAbs, relPath: cleanZipRel } = resolveSafePath(VPS_FILES_ROOT, zipRelPath);
-  await assertRealPathInside(VPS_FILES_ROOT, zipAbs);
+export async function extractZipArchive(
+  zipRelPath: string,
+  destDirRel?: string,
+  locationId?: string
+): Promise<{ extractedTo: string; fileCount: number }> {
+  const location = getLocationById(locationId);
+  const { absPath: zipAbs, relPath: cleanZipRel } = await resolveLocationPath(location, zipRelPath, {
+    mustExist: true,
+    requireWritable: true,
+  });
 
   const defaultFolderName = path.basename(cleanZipRel, path.extname(cleanZipRel));
   const parentRel = cleanZipRel.includes('/') ? cleanZipRel.slice(0, cleanZipRel.lastIndexOf('/')) : '';
-  const targetBaseRel = destDirRel !== undefined ? destDirRel : (parentRel ? `${parentRel}/${defaultFolderName}` : defaultFolderName);
-  const { absPath: targetBaseAbs, relPath: cleanTargetBaseRel } = resolveSafePath(VPS_FILES_ROOT, targetBaseRel);
+  const targetBaseRel =
+    destDirRel !== undefined ? destDirRel : parentRel ? `${parentRel}/${defaultFolderName}` : defaultFolderName;
+  const { absPath: targetBaseAbs, relPath: cleanTargetBaseRel } = await resolveLocationPath(location, targetBaseRel, {
+    requireWritable: true,
+  });
 
   await fs.mkdir(targetBaseAbs, { recursive: true });
 
@@ -798,6 +1234,7 @@ export async function extractZipArchive(zipRelPath: string, destDirRel?: string)
 
     // Resolve safely inside targetBaseAbs (Zip Slip protection)
     const { absPath: outAbs } = resolveSafePath(targetBaseAbs, normalized);
+    if (isPathProtected(outAbs)) continue;
     if (normalized.endsWith('/')) {
       await fs.mkdir(outAbs, { recursive: true });
     } else {
@@ -810,43 +1247,8 @@ export async function extractZipArchive(zipRelPath: string, destDirRel?: string)
   return { extractedTo: cleanTargetBaseRel, fileCount };
 }
 
-export async function getStorageStats(): Promise<{
-  totalBytes: number;
-  quotaBytes: number;
-  fileCount: number;
-  folderCount: number;
-  trashBytes: number;
-  trashCount: number;
-  categories: Record<'code' | 'document' | 'media' | 'archive' | 'other', number>;
-}> {
-  const all = await listAllEntriesRecursive('');
-  const categories = { code: 0, document: 0, media: 0, archive: 0, other: 0 };
-  let totalBytes = 0;
-  let fileCount = 0;
-  let folderCount = 0;
-
-  for (const entry of all) {
-    if (entry.isDirectory) {
-      folderCount++;
-    } else {
-      fileCount++;
-      totalBytes += entry.size;
-      if (entry.category !== 'folder') {
-        categories[entry.category] += entry.size;
-      }
-    }
-  }
-
+export async function getTrashSummary(): Promise<{ trashBytes: number; trashCount: number }> {
   const trash = await getTrashIndex();
   const trashBytes = trash.reduce((acc, item) => acc + item.size, 0);
-
-  return {
-    totalBytes,
-    quotaBytes: 25 * 1024 * 1024 * 1024, // 25 GB VPS partition budget indicator
-    fileCount,
-    folderCount,
-    trashBytes,
-    trashCount: trash.length,
-    categories,
-  };
+  return { trashBytes, trashCount: trash.length };
 }

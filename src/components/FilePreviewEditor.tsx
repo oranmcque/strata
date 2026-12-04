@@ -5,6 +5,7 @@ import {
   Download,
   FileCode2,
   Info,
+  Lock,
   Save,
   Shield,
   WrapText,
@@ -18,6 +19,9 @@ import { FileGlyph } from './FileGlyph';
 interface FilePreviewEditorProps {
   entry: FileEntry;
   initialTab?: 'editor' | 'details';
+  readOnly?: boolean;
+  humanReadableSizes?: boolean;
+  timeFormat?: '12h' | '24h';
   onClose: () => void;
   onSaved: (updated: FileEntry) => void;
 }
@@ -25,6 +29,9 @@ interface FilePreviewEditorProps {
 export function FilePreviewEditor({
   entry,
   initialTab = 'editor',
+  readOnly = false,
+  humanReadableSizes = true,
+  timeFormat = '24h',
   onClose,
   onSaved,
 }: FilePreviewEditorProps) {
@@ -47,7 +54,7 @@ export function FilePreviewEditor({
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
-  const isDirty = canEdit && content !== originalContent;
+  const isDirty = canEdit && !readOnly && content !== originalContent;
 
   useEffect(() => {
     let active = true;
@@ -57,7 +64,7 @@ export function FilePreviewEditor({
     async function load() {
       try {
         if (canEdit) {
-          const res = await api.readFileContent(entry.path);
+          const res = await api.readFileContent(entry.path, entry.locationId);
           if (!active) return;
           setContent(res.content);
           setOriginalContent(res.content);
@@ -65,7 +72,7 @@ export function FilePreviewEditor({
           setLiveEntry(res.entry);
           setModeOctal(res.entry.modeOctal);
         } else {
-          const res = await api.getFileDetails(entry.path);
+          const res = await api.getFileDetails(entry.path, entry.locationId);
           if (!active) return;
           setLiveEntry(res.entry);
           setSha256(res.sha256);
@@ -82,20 +89,20 @@ export function FilePreviewEditor({
     return () => {
       active = false;
     };
-  }, [entry.path, canEdit]);
+  }, [entry.path, entry.locationId, canEdit]);
 
   const handleSave = async () => {
-    if (!canEdit || saving) return;
+    if (!canEdit || readOnly || saving) return;
     setSaving(true);
     setError(null);
     setStatusMessage(null);
     try {
-      const res = await api.saveFileContent(liveEntry.path, content);
+      const res = await api.saveFileContent(liveEntry.path, content, liveEntry.locationId);
       setOriginalContent(content);
       setSha256(res.sha256);
       setLiveEntry(res.entry);
       onSaved(res.entry);
-      setStatusMessage('Saved to VPS disk');
+      setStatusMessage('Saved to disk');
       setTimeout(() => setStatusMessage(null), 2400);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Save failed');
@@ -106,7 +113,7 @@ export function FilePreviewEditor({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's' && canEdit && tab === 'editor') {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's' && canEdit && !readOnly && tab === 'editor') {
         e.preventDefault();
         handleSave();
       } else if (e.key === 'Escape') {
@@ -118,10 +125,11 @@ export function FilePreviewEditor({
   });
 
   const handleApplyChmod = async () => {
+    if (readOnly) return;
     setSavingMode(true);
     setError(null);
     try {
-      const res = await api.chmodEntry(liveEntry.path, modeOctal);
+      const res = await api.chmodEntry(liveEntry.path, modeOctal, liveEntry.locationId);
       setLiveEntry(res.entry);
       setModeOctal(res.entry.modeOctal);
       onSaved(res.entry);
@@ -135,6 +143,7 @@ export function FilePreviewEditor({
   };
 
   const toggleBit = (digitIdx: 0 | 1 | 2, bitVal: 4 | 2 | 1) => {
+    if (readOnly) return;
     const digits = modeOctal.padStart(3, '0').split('').map(Number);
     digits[digitIdx] = digits[digitIdx] ^ bitVal;
     setModeOctal(digits.join(''));
@@ -151,7 +160,6 @@ export function FilePreviewEditor({
         aria-label={liveEntry.name}
         className="relative z-10 w-full max-w-3xl h-full bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col"
       >
-        {/* Top bar */}
         <div className="h-14 px-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <FileGlyph category={liveEntry.category} size={18} />
@@ -160,6 +168,12 @@ export function FilePreviewEditor({
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
                   {liveEntry.name}
                 </h3>
+                {readOnly && (
+                  <span className="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                    <Lock size={11} />
+                    Read-only
+                  </span>
+                )}
                 {isDirty && (
                   <span className="text-xs text-amber-600 dark:text-amber-400 font-medium whitespace-nowrap">
                     Unsaved
@@ -187,26 +201,28 @@ export function FilePreviewEditor({
                 >
                   <WrapText size={16} />
                 </button>
-                <button
-                  type="button"
-                  disabled={!isDirty || saving}
-                  onClick={handleSave}
-                  className="min-h-[36px] px-3.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-45 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
-                >
-                  <Save size={14} />
-                  {saving ? 'Saving...' : 'Save'}
-                </button>
+                {!readOnly && (
+                  <button
+                    type="button"
+                    disabled={!isDirty || saving}
+                    onClick={handleSave}
+                    className="min-h-[36px] px-3.5 rounded-lg accent-bg disabled:opacity-45 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                  >
+                    <Save size={14} />
+                    {saving ? 'Saving...' : 'Save'}
+                  </button>
+                )}
               </>
             )}
 
-            <a
-              href={api.getDownloadUrl(liveEntry.path)}
-              download
+            <button
+              type="button"
               aria-label="Download file"
+              onClick={() => api.downloadFileAuthenticated(liveEntry.path, liveEntry.name, liveEntry.locationId)}
               className="min-h-[36px] min-w-[36px] rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               <Download size={16} />
-            </a>
+            </button>
 
             <button
               type="button"
@@ -219,7 +235,6 @@ export function FilePreviewEditor({
           </div>
         </div>
 
-        {/* Sub-tabs */}
         <div className="px-4 py-2 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 bg-slate-50/70 dark:bg-slate-900/50 shrink-0">
           <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-200/70 dark:bg-slate-800">
             {(canEdit || canPreviewImage) && (
@@ -233,7 +248,7 @@ export function FilePreviewEditor({
                 }`}
               >
                 <FileCode2 size={13} />
-                {canEdit ? 'Editor' : 'Preview'}
+                {canEdit ? (readOnly ? 'Viewer' : 'Editor') : 'Preview'}
               </button>
             )}
             <button
@@ -254,9 +269,9 @@ export function FilePreviewEditor({
             {statusMessage ? (
               <span className="text-emerald-600 dark:text-emerald-400 font-sans font-medium">{statusMessage}</span>
             ) : canEdit ? (
-              `${lineCount} lines · ${formatBytes(liveEntry.size)}`
+              `${lineCount} lines · ${formatBytes(liveEntry.size, humanReadableSizes)}`
             ) : (
-              formatBytes(liveEntry.size)
+              formatBytes(liveEntry.size, humanReadableSizes)
             )}
           </div>
         </div>
@@ -267,7 +282,6 @@ export function FilePreviewEditor({
           </div>
         )}
 
-        {/* Body */}
         <div className="flex-1 overflow-auto">
           {loading ? (
             <div className="p-6 text-sm text-slate-500">Loading file contents...</div>
@@ -283,6 +297,7 @@ export function FilePreviewEditor({
               </div>
               <textarea
                 value={content}
+                readOnly={readOnly}
                 onChange={(e) => setContent(e.target.value)}
                 spellCheck={false}
                 className={`flex-1 w-full h-full min-h-[420px] p-4 bg-transparent font-mono text-[13px] leading-6 text-slate-900 dark:text-slate-100 focus:outline-none resize-none ${
@@ -293,7 +308,7 @@ export function FilePreviewEditor({
           ) : tab === 'editor' && canPreviewImage ? (
             <div className="p-6 flex items-center justify-center min-h-[360px] bg-slate-50 dark:bg-slate-950">
               <img
-                src={api.getPreviewUrl(liveEntry.path)}
+                src={api.getPreviewUrl(liveEntry.path, liveEntry.locationId)}
                 alt={liveEntry.name}
                 referrerPolicy="no-referrer"
                 className="max-h-[70vh] max-w-full rounded-lg border border-slate-200 dark:border-slate-800 object-contain"
@@ -301,7 +316,6 @@ export function FilePreviewEditor({
             </div>
           ) : (
             <div className="p-5 space-y-6">
-              {/* Metadata table */}
               <div>
                 <h4 className="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-2.5">
                   File Properties
@@ -320,13 +334,13 @@ export function FilePreviewEditor({
                     <dd className="font-mono text-xs tabular-nums text-slate-900 dark:text-slate-100">
                       {liveEntry.isDirectory
                         ? `${liveEntry.itemCount ?? 0} entries`
-                        : `${formatBytes(liveEntry.size)} (${liveEntry.size.toLocaleString()} B)`}
+                        : `${formatBytes(liveEntry.size, humanReadableSizes)} (${liveEntry.size.toLocaleString()} B)`}
                     </dd>
                   </div>
                   <div className="px-4 py-2.5 flex items-center justify-between gap-4">
                     <dt className="text-slate-500 dark:text-slate-400">Modified</dt>
                     <dd className="font-mono text-xs tabular-nums text-slate-900 dark:text-slate-100">
-                      {formatExactTimestamp(liveEntry.mtimeMs)}
+                      {formatExactTimestamp(liveEntry.mtimeMs, timeFormat)}
                     </dd>
                   </div>
                   {sha256 && (
@@ -354,7 +368,6 @@ export function FilePreviewEditor({
                 </dl>
               </div>
 
-              {/* Unix chmod editor */}
               <div>
                 <div className="flex items-center justify-between mb-2.5">
                   <h4 className="text-xs font-semibold text-slate-500 dark:text-slate-400 inline-flex items-center gap-1.5">
@@ -383,10 +396,11 @@ export function FilePreviewEditor({
                             <div key={bit} className="flex justify-center">
                               <button
                                 type="button"
+                                disabled={readOnly}
                                 onClick={() => toggleBit(dIdx, bit)}
-                                className={`w-9 h-9 rounded-lg border flex items-center justify-center transition-colors ${
+                                className={`w-9 h-9 rounded-lg border flex items-center justify-center transition-colors disabled:opacity-45 ${
                                   (digit & bit) !== 0
-                                    ? 'bg-blue-600 border-blue-600 text-white'
+                                    ? 'accent-bg accent-border text-white'
                                     : 'border-slate-300 dark:border-slate-700 text-transparent hover:border-slate-400'
                                 }`}
                               >
@@ -399,29 +413,31 @@ export function FilePreviewEditor({
                     })}
                   </div>
 
-                  <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2">
-                      <label htmlFor="chmod-octal" className="text-xs text-slate-500 dark:text-slate-400">
-                        Octal
-                      </label>
-                      <input
-                        id="chmod-octal"
-                        type="text"
-                        maxLength={3}
-                        value={modeOctal}
-                        onChange={(e) => setModeOctal(e.target.value.replace(/[^0-7]/g, '').slice(0, 3))}
-                        className="w-16 h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-sm text-center text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                      />
+                  {!readOnly && (
+                    <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2">
+                        <label htmlFor="chmod-octal" className="text-xs text-slate-500 dark:text-slate-400">
+                          Octal
+                        </label>
+                        <input
+                          id="chmod-octal"
+                          type="text"
+                          maxLength={3}
+                          value={modeOctal}
+                          onChange={(e) => setModeOctal(e.target.value.replace(/[^0-7]/g, '').slice(0, 3))}
+                          className="w-16 h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-sm text-center text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        disabled={savingMode || !/^[0-7]{3}$/.test(modeOctal)}
+                        onClick={handleApplyChmod}
+                        className="min-h-[38px] px-4 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-medium disabled:opacity-45 whitespace-nowrap"
+                      >
+                        {savingMode ? 'Applying...' : 'Apply permissions'}
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      disabled={savingMode || !/^[0-7]{3}$/.test(modeOctal)}
-                      onClick={handleApplyChmod}
-                      className="min-h-[38px] px-4 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-medium disabled:opacity-45 whitespace-nowrap"
-                    >
-                      {savingMode ? 'Applying...' : 'Apply permissions'}
-                    </button>
-                  </div>
+                  )}
                 </div>
               </div>
             </div>

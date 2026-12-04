@@ -6,6 +6,12 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
+:root {
+  --strata-accent: #2563eb;
+  --strata-accent-soft: color-mix(in srgb, var(--strata-accent) 12%, transparent);
+  --strata-accent-border: color-mix(in srgb, var(--strata-accent) 35%, transparent);
+}
+
 @layer base {
   html {
     font-family: var(--font-sans);
@@ -21,11 +27,30 @@
   }
 }
 
+.accent-bg {
+  background-color: var(--strata-accent);
+}
+
+.accent-bg:hover {
+  filter: brightness(0.92);
+}
+
+.accent-text {
+  color: var(--strata-accent);
+}
+
+.accent-soft {
+  background-color: var(--strata-accent-soft);
+}
+
+.accent-border {
+  border-color: var(--strata-accent);
+}
+
 .pb-safe {
   padding-bottom: max(env(safe-area-inset-bottom, 0px), 0.25rem);
 }
 
-/* Subtle slim scrollbars for high-density file tables and sidebars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

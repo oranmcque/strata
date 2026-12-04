@@ -2,7 +2,8 @@ import crypto from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import { assertSafeRemoteUrl, resolveSafePath, validateEntryName } from './security.ts';
-import { DATA_ROOT, VPS_FILES_ROOT, sha256File } from './storage.ts';
+import { DATA_ROOT, DEFAULT_FILES_ROOT as VPS_FILES_ROOT } from './config.ts';
+import { sha256File } from './storage.ts';
 
 export type SyncProviderType = 'mirror' | 's3' | 'webdav';
 export type SyncDirection = 'bidirectional' | 'push' | 'pull';
