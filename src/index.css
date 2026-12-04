@@ -25,6 +25,15 @@
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
 }
 
 .accent-bg {

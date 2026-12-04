@@ -199,7 +199,10 @@ export function SettingsView({
 
   const handleRemoveLocation = (idx: number) => {
     if (draft.locations.length <= 1) {
-      onNotify('At least one storage location must remain configured.', 'error');
+      onNotify(
+        'At least one storage location is required — add another location first, or edit this one directly.',
+        'error'
+      );
       return;
     }
     setDraft((prev) => ({
@@ -483,10 +486,18 @@ export function SettingsView({
                       </button>
                       <button
                         type="button"
-                        disabled={draft.locations.length <= 1}
                         onClick={() => handleRemoveLocation(idx)}
+                        title={
+                          draft.locations.length <= 1
+                            ? 'Add another location before removing the last one, or edit this path directly'
+                            : `Remove ${loc.label}`
+                        }
                         aria-label={`Remove ${loc.label}`}
-                        className="min-h-[38px] min-w-[36px] rounded-lg border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-500 hover:text-red-600 hover:border-red-300 dark:hover:text-red-400 disabled:opacity-35"
+                        className={`min-h-[38px] min-w-[36px] rounded-lg border border-slate-200 dark:border-slate-700 flex items-center justify-center transition-colors ${
+                          draft.locations.length <= 1
+                            ? 'text-slate-400/70 hover:text-amber-600 hover:border-amber-300 dark:text-slate-500 dark:hover:text-amber-400'
+                            : 'text-slate-500 hover:text-red-600 hover:border-red-300 hover:bg-red-50 dark:hover:text-red-400 dark:hover:bg-red-500/10'
+                        }`}
                       >
                         <Trash2 size={14} />
                       </button>

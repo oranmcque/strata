@@ -139,6 +139,7 @@ export default function App() {
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [breadcrumbDropTarget, setBreadcrumbDropTarget] = useState<string | null>(null);
   const [quickSyncing, setQuickSyncing] = useState(false);
+  const [deletingKeys, setDeletingKeys] = useState<Set<string>>(new Set());
 
   // Modals & sheets
   const [actionSheetEntry, setActionSheetEntry] = useState<FileEntry | null>(null);
@@ -493,37 +494,84 @@ export default function App() {
   const handleDeleteEntries = useCallback(
     async (paths: string[], locationIdOverride?: string) => {
       if (paths.length === 0) return;
-      const locId = locationIdOverride ?? activeLocation?.id;
+
+      // Group paths by their owning locationId so deletes from Recent/Starred or mixed views always target the right mount
+      const grouped = new Map<string, string[]>();
+      if (locationIdOverride) {
+        grouped.set(locationIdOverride, paths);
+      } else {
+        for (const p of paths) {
+          const match = entries.find((e) => e.path === p);
+          const locId = match?.locationId ?? activeLocation?.id ?? '';
+          if (!locId) continue;
+          const bucket = grouped.get(locId) ?? [];
+          bucket.push(p);
+          grouped.set(locId, bucket);
+        }
+      }
+
+      if (grouped.size === 0) return;
+
+      const keysToMark: string[] = [];
+      for (const [locId, locPaths] of grouped.entries()) {
+        for (const p of locPaths) keysToMark.push(`${locId}:${p}`);
+      }
+
+      setDeletingKeys((prev) => {
+        const next = new Set(prev);
+        for (const k of keysToMark) next.add(k);
+        return next;
+      });
+
       try {
-        const res = await api.deleteEntries(paths, locId);
+        const allTrashedIds: string[] = [];
+        const allDirectDeleted: string[] = [];
+
+        for (const [locId, locPaths] of grouped.entries()) {
+          const res = await api.deleteEntries(locPaths, locId);
+          for (const item of res.trashed) allTrashedIds.push(item.id);
+          for (const rel of res.deletedDirectly) allDirectDeleted.push(rel);
+        }
+
         setSelectedPaths(new Set());
+        setPreviewState((prev) => {
+          if (!prev) return null;
+          const prevKey = `${prev.entry.locationId}:${prev.entry.path}`;
+          return keysToMark.includes(prevKey) ? null : prev;
+        });
+
         await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
 
-        if (res.trashed.length > 0) {
-          const ids = res.trashed.map((t) => t.id);
+        if (allTrashedIds.length > 0) {
           notify(
-            `Moved ${ids.length} ${ids.length === 1 ? 'item' : 'items'} to Trash`,
+            `Moved ${allTrashedIds.length} ${allTrashedIds.length === 1 ? 'item' : 'items'} to Trash`,
             'neutral',
             {
               label: 'Undo',
               action: async () => {
-                await api.restoreTrash(ids);
+                await api.restoreTrash(allTrashedIds);
                 await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
                 notify('Restored from Trash', 'success');
               },
             }
           );
-        } else if (res.deletedDirectly.length > 0) {
+        } else if (allDirectDeleted.length > 0) {
           notify(
-            `Deleted ${res.deletedDirectly.length} ${res.deletedDirectly.length === 1 ? 'item' : 'items'} directly (Trash disabled for this mount)`,
+            `Deleted ${allDirectDeleted.length} ${allDirectDeleted.length === 1 ? 'item' : 'items'} directly (Trash disabled for this mount)`,
             'neutral'
           );
         }
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Delete failed', 'error');
+      } finally {
+        setDeletingKeys((prev) => {
+          const next = new Set(prev);
+          for (const k of keysToMark) next.delete(k);
+          return next;
+        });
       }
     },
-    [activeLocation?.id, loadCurrentView, refreshTreeAndStats, notify]
+    [entries, activeLocation?.id, loadCurrentView, refreshTreeAndStats, notify]
   );
 
   const handlePasteHere = useCallback(async () => {
@@ -1040,14 +1088,22 @@ export default function App() {
                 }
               }}
               onDeletePermanent={async (ids) => {
-                await api.deleteTrashPermanently(ids);
-                await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
-                notify('Permanently deleted', 'neutral');
+                try {
+                  await api.deleteTrashPermanently(ids);
+                  await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
+                  notify('Permanently deleted', 'neutral');
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : 'Permanent delete failed', 'error');
+                }
               }}
               onEmptyTrash={async () => {
-                await api.emptyTrash();
-                await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
-                notify('Trash emptied', 'neutral');
+                try {
+                  await api.emptyTrash();
+                  await Promise.all([loadCurrentView(), refreshTreeAndStats()]);
+                  notify('Trash emptied', 'neutral');
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : 'Failed to empty Trash', 'error');
+                }
               }}
             />
           ) : (
@@ -1314,6 +1370,7 @@ export default function App() {
                 sortOrder={sortOrder}
                 selectedPaths={selectedPaths}
                 cutPaths={cutSet}
+                deletingKeys={deletingKeys}
                 syncMap={syncMap}
                 readOnly={isReadOnlyLocation}
                 humanReadableSizes={humanReadableSizes}

@@ -24,6 +24,7 @@ interface FileBrowserProps {
   sortOrder: SortOrder;
   selectedPaths: Set<string>;
   cutPaths: Set<string>;
+  deletingKeys?: Set<string>;
   syncMap: PrimarySyncMap | null;
   readOnly?: boolean;
   humanReadableSizes?: boolean;
@@ -52,6 +53,7 @@ export function FileBrowser({
   sortOrder,
   selectedPaths,
   cutPaths,
+  deletingKeys,
   syncMap,
   readOnly = false,
   humanReadableSizes = true,
@@ -76,7 +78,8 @@ export function FileBrowser({
   const isCompact = viewMode === 'compact';
 
   const handleDragStart = (e: React.DragEvent, entry: FileEntry) => {
-    if (readOnly) {
+    const target = e.target as HTMLElement | null;
+    if (readOnly || target?.closest('button, [data-no-drag="true"]')) {
       e.preventDefault();
       return;
     }
@@ -168,15 +171,17 @@ export function FileBrowser({
     return (
       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3">
         {entries.map((entry) => {
+          const entryKey = `${entry.locationId}:${entry.path}`;
           const isSelected = selectedPaths.has(entry.path);
           const isCut = cutPaths.has(entry.path);
+          const isDeleting = Boolean(deletingKeys?.has(entryKey));
           const isDropTarget = !readOnly && entry.isDirectory && dropHoverFolder === entry.path;
           const syncAction = entry.isDirectory ? undefined : syncMap?.statuses[entry.path];
 
           return (
             <div
-              key={`${entry.locationId}:${entry.path}`}
-              draggable={!readOnly}
+              key={entryKey}
+              draggable={!readOnly && !isDeleting}
               onDragStart={(e) => handleDragStart(e, entry)}
               onDragOver={entry.isDirectory ? (e) => handleFolderDragOver(e, entry.path) : undefined}
               onDragLeave={entry.isDirectory ? () => setDropHoverFolder(null) : undefined}
@@ -187,12 +192,21 @@ export function FileBrowser({
                   : isSelected
                     ? 'accent-border accent-soft'
                     : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300 dark:hover:border-slate-700'
-              } ${isCut ? 'opacity-50' : ''}`}
+              } ${isCut || isDeleting ? 'opacity-50' : ''}`}
               onClick={() => onOpenEntry(entry)}
             >
-              <div className="flex items-center justify-between px-2.5 pt-2">
+              <div
+                data-no-drag="true"
+                onMouseDown={(e) => e.stopPropagation()}
+                onDragStart={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+                className="flex items-center justify-between px-2.5 pt-2"
+              >
                 <button
                   type="button"
+                  draggable={false}
                   aria-label={`Select ${entry.name}`}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -206,17 +220,36 @@ export function FileBrowser({
                 >
                   <Check size={14} strokeWidth={2.5} className={isSelected ? 'opacity-100' : 'opacity-40'} />
                 </button>
-                <button
-                  type="button"
-                  aria-label={`Actions for ${entry.name}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onOpenActionSheet(entry);
-                  }}
-                  className="w-8 h-8 rounded-md flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                >
-                  <MoreHorizontal size={16} />
-                </button>
+                <div className="flex items-center gap-0.5">
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      draggable={false}
+                      disabled={isDeleting}
+                      title="Delete"
+                      aria-label={`Delete ${entry.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onQuickDelete(entry);
+                      }}
+                      className="w-8 h-8 rounded-md flex items-center justify-center text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:text-red-400 dark:hover:bg-red-500/10 transition-colors disabled:opacity-40"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    draggable={false}
+                    aria-label={`Actions for ${entry.name}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenActionSheet(entry);
+                    }}
+                    className="w-8 h-8 rounded-md flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                  >
+                    <MoreHorizontal size={16} />
+                  </button>
+                </div>
               </div>
 
               <div className="h-24 px-4 flex items-center justify-center">
@@ -311,15 +344,17 @@ export function FileBrowser({
           </thead>
           <tbody className={`divide-y divide-slate-100 dark:divide-slate-800/80 ${isCompact ? 'text-xs' : 'text-sm'}`}>
             {entries.map((entry) => {
+              const entryKey = `${entry.locationId}:${entry.path}`;
               const isSelected = selectedPaths.has(entry.path);
               const isCut = cutPaths.has(entry.path);
+              const isDeleting = Boolean(deletingKeys?.has(entryKey));
               const isDropTarget = !readOnly && entry.isDirectory && dropHoverFolder === entry.path;
               const syncAction = entry.isDirectory ? undefined : syncMap?.statuses[entry.path];
 
               return (
                 <tr
-                  key={`${entry.locationId}:${entry.path}`}
-                  draggable={!readOnly}
+                  key={entryKey}
+                  draggable={!readOnly && !isDeleting}
                   onDragStart={(e) => handleDragStart(e, entry)}
                   onDragOver={entry.isDirectory ? (e) => handleFolderDragOver(e, entry.path) : undefined}
                   onDragLeave={entry.isDirectory ? () => setDropHoverFolder(null) : undefined}
@@ -331,10 +366,16 @@ export function FileBrowser({
                       : isSelected
                         ? 'accent-soft'
                         : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                  } ${isCut ? 'opacity-50' : ''}`}
+                  } ${isCut || isDeleting ? 'opacity-50' : ''}`}
                 >
                   <td
+                    data-no-drag="true"
                     className={`pl-4 pr-2 ${isCompact ? 'py-1' : 'py-2'}`}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onDragStart={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
                     onClick={(e) => {
                       e.stopPropagation();
                       onToggleSelect(entry.path, e.shiftKey);
@@ -342,6 +383,7 @@ export function FileBrowser({
                   >
                     <button
                       type="button"
+                      draggable={false}
                       aria-label={`Select ${entry.name}`}
                       className={`w-4 h-4 rounded border flex items-center justify-center transition-colors ${
                         isSelected
@@ -410,47 +452,74 @@ export function FileBrowser({
                   </td>
 
                   <td
+                    data-no-drag="true"
                     className={`pl-2 pr-3 text-right ${isCompact ? 'py-0.5' : 'py-1.5'}`}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onDragStart={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
                     onClick={(e) => e.stopPropagation()}
                   >
-                    <div className="inline-flex items-center justify-end gap-0.5 opacity-80 group-hover:opacity-100 transition-opacity">
+                    <div className="inline-flex items-center justify-end gap-0.5 opacity-85 group-hover:opacity-100 transition-opacity">
                       {!readOnly && (
                         <button
                           type="button"
+                          draggable={false}
                           title="Move to folder"
                           aria-label={`Move ${entry.name}`}
-                          onClick={() => onQuickMove(entry)}
-                          className="w-8 h-8 rounded-md flex items-center justify-center text-slate-500 hover:text-blue-600 hover:bg-blue-50 dark:text-slate-400 dark:hover:text-blue-400 dark:hover:bg-blue-500/10 transition-colors"
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onQuickMove(entry);
+                          }}
+                          className="w-8 h-8 rounded-md flex items-center justify-center text-slate-500 hover:text-blue-600 hover:bg-blue-50 dark:text-slate-400 dark:hover:text-blue-400 dark:hover:bg-blue-500/10 transition-colors cursor-pointer"
                         >
                           <FolderInput size={15} />
                         </button>
                       )}
                       <button
                         type="button"
+                        draggable={false}
                         title="Download"
                         aria-label={`Download ${entry.name}`}
-                        onClick={() => api.downloadFileAuthenticated(entry.path, entry.name, entry.locationId)}
-                        className="w-8 h-8 rounded-md flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-100 dark:hover:bg-slate-800 transition-colors"
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          api.downloadFileAuthenticated(entry.path, entry.name, entry.locationId);
+                        }}
+                        className="w-8 h-8 rounded-md flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                       >
                         <Download size={15} />
                       </button>
                       {!readOnly && (
                         <button
                           type="button"
+                          draggable={false}
+                          disabled={isDeleting}
                           title="Delete"
                           aria-label={`Delete ${entry.name}`}
-                          onClick={() => onQuickDelete(entry)}
-                          className="w-8 h-8 rounded-md flex items-center justify-center text-slate-500 hover:text-red-600 hover:bg-red-50 dark:text-slate-400 dark:hover:text-red-400 dark:hover:bg-red-500/10 transition-colors"
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onQuickDelete(entry);
+                          }}
+                          className="w-8 h-8 rounded-md flex items-center justify-center text-slate-500 hover:text-red-600 hover:bg-red-50 dark:text-slate-400 dark:hover:text-red-400 dark:hover:bg-red-500/10 transition-colors cursor-pointer disabled:opacity-40"
                         >
                           <Trash2 size={15} />
                         </button>
                       )}
                       <button
                         type="button"
+                        draggable={false}
                         title="More actions"
                         aria-label={`More actions for ${entry.name}`}
-                        onClick={() => onOpenActionSheet(entry)}
-                        className="w-8 h-8 rounded-md flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-100 dark:hover:bg-slate-800 transition-colors"
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenActionSheet(entry);
+                        }}
+                        className="w-8 h-8 rounded-md flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                       >
                         <MoreHorizontal size={15} />
                       </button>
@@ -466,16 +535,18 @@ export function FileBrowser({
       {/* Mobile Touch-First List Rows */}
       <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800/80">
         {entries.map((entry) => {
+          const entryKey = `${entry.locationId}:${entry.path}`;
           const isSelected = selectedPaths.has(entry.path);
           const isCut = cutPaths.has(entry.path);
+          const isDeleting = Boolean(deletingKeys?.has(entryKey));
           const syncAction = entry.isDirectory ? undefined : syncMap?.statuses[entry.path];
 
           return (
             <div
-              key={`${entry.locationId}:${entry.path}`}
-              className={`min-h-[62px] px-2 flex items-center gap-1 transition-colors ${
+              key={entryKey}
+              className={`min-h-[62px] px-2 flex items-center gap-0.5 transition-colors ${
                 isSelected ? 'accent-soft' : 'active:bg-slate-50 dark:active:bg-slate-800/50'
-              } ${isCut ? 'opacity-50' : ''}`}
+              } ${isCut || isDeleting ? 'opacity-50' : ''}`}
             >
               <button
                 type="button"
@@ -524,6 +595,18 @@ export function FileBrowser({
                   </div>
                 </div>
               </button>
+
+              {!readOnly && (
+                <button
+                  type="button"
+                  disabled={isDeleting}
+                  aria-label={`Delete ${entry.name}`}
+                  onClick={() => onQuickDelete(entry)}
+                  className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-400 hover:text-red-600 dark:hover:text-red-400 active:bg-red-50 dark:active:bg-red-500/10 rounded-lg shrink-0 disabled:opacity-40"
+                >
+                  <Trash2 size={17} />
+                </button>
+              )}
 
               <button
                 type="button"
